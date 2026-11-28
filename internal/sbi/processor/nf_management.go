@@ -20,18 +20,15 @@ import (
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/gin-gonic/gin"
 	"github.com/mitchellh/mapstructure"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/db"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/nrf/internal/util"
 	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
 	timedecode "github.com/free5gc/util/mapstruct"
-	"github.com/free5gc/util/mongoapi"
 )
 
 // sweepBatchSize bounds one pass of either sweep; a larger backlog drains
@@ -53,19 +50,12 @@ func (p *Processor) SuspendStaleNfProfiles(ctx context.Context, uptime time.Dura
 	factor := factory.NrfConfig.GetHeartbeatSuspendFactor()
 	now := time.Now().UTC()
 
-	coll := nrf_context.NfProfileCollection()
-
 	// A profile without lastHeartBeat (an older NRF, a failed stamp) gets one full deadline from now.
-	if _, err := coll.UpdateMany(ctx,
-		bson.M{
-			"nfStatus":                     bson.M{"$in": suspendableStatuses},
-			nrf_context.LastHeartBeatField: bson.M{"$exists": false},
-		},
-		bson.M{"$set": bson.M{nrf_context.LastHeartBeatField: now.Format(time.RFC3339)}}); err != nil {
+	if err := p.Db().BackfillNfHeartbeats(ctx, now); err != nil {
 		logger.NfmLog.Errorf("Backfill lastHeartBeat err: %+v", err)
 	}
 
-	stored, err := coll.Distinct(ctx, "heartBeatTimer", bson.M{"nfStatus": bson.M{"$in": suspendableStatuses}})
+	stored, err := p.Db().ListNfHeartbeatTimers(ctx)
 	if err != nil {
 		logger.NfmLog.Errorf("Read stored heartBeatTimer err: %+v", err)
 		return
@@ -79,25 +69,19 @@ func (p *Processor) SuspendStaleNfProfiles(ctx context.Context, uptime time.Dura
 		if !suspendGraceElapsed(uptime, deadline) {
 			continue
 		}
-		timerMatch := bson.A{bson.M{"heartBeatTimer": timer}}
-		if timer == float64(configured) {
-			// A profile stored by an older NRF may hold no usable timer: the configured one applies.
-			timerMatch = append(timerMatch, bson.M{"heartBeatTimer": bson.M{"$not": bson.M{"$gt": 0}}})
-		}
-		stale := bson.M{
-			nrf_context.LastHeartBeatField: bson.M{"$lt": now.Add(-deadline).Format(time.RFC3339)},
-			"$or":                          timerMatch,
+		query := db.NfSuspensionQuery{
+			Timer: timer, IncludeUnusableTimer: timer == float64(configured), Before: now.Add(-deadline), At: now,
 		}
 		for _, from := range suspendableStatuses {
 			suspended = append(suspended,
-				claimStaleNfProfiles(ctx, coll, from, stale, now, sweepBatchSize-len(suspended))...)
+				p.claimStaleNfProfiles(ctx, from, query, sweepBatchSize-len(suspended))...)
 		}
 	}
 
 	forEachConcurrently(suspended, func(profile *models.Nrf_NFMgmt_NFProfile) {
 		// A heart-beat that lifted the suspension meanwhile notified on its own; a SUSPENDED sent
 		// now would land after its REGISTERED.
-		if !stillSuspended(ctx, coll, profile.NfInstanceId) {
+		if !p.stillSuspended(ctx, profile.NfInstanceId) {
 			return
 		}
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, profile)
@@ -106,12 +90,9 @@ func (p *Processor) SuspendStaleNfProfiles(ctx context.Context, uptime time.Dura
 
 // stillSuspended reports whether the instance is still SUSPENDED. A failed read counts as yes: the
 // claim happened, so subscribers must hear of it.
-func stillSuspended(ctx context.Context, coll *mongo.Collection, nfInstanceID string) bool {
-	err := coll.FindOne(ctx, bson.M{
-		"nfInstanceId": nfInstanceID,
-		"nfStatus":     string(models.Nrf_NFMgmt_NFStatus_SUSPENDED),
-	}).Err()
-	return !errors.Is(err, mongo.ErrNoDocuments)
+func (p *Processor) stillSuspended(ctx context.Context, nfInstanceID string) bool {
+	suspended, err := p.Db().IsNfProfileSuspended(ctx, nfInstanceID)
+	return suspended || err != nil
 }
 
 // heartBeatTimers returns the configured timer, which also stands for profiles stored without a usable
@@ -143,27 +124,14 @@ func suspendGraceElapsed(uptime, deadline time.Duration) bool {
 
 // claimStaleNfProfiles suspends up to limit instances in status from that match stale.
 // Each findOneAndUpdate claims one instance, so replicas sharing the database notify disjoint sets.
-func claimStaleNfProfiles(ctx context.Context, coll *mongo.Collection, from string, stale bson.M, now time.Time,
-	limit int,
+func (p *Processor) claimStaleNfProfiles(
+	ctx context.Context, from string, query db.NfSuspensionQuery, limit int,
 ) []models.Nrf_NFMgmt_NFProfile {
-	filter := maps.Clone(stale)
-	filter["nfStatus"] = from
-
+	query.From = from
 	var claimed []models.Nrf_NFMgmt_NFProfile
 	for i := 0; i < limit; i++ {
-		var raw map[string]interface{}
-		err := coll.FindOneAndUpdate(ctx,
-			filter,
-			// suspendedAt starts the drop clock, fresh at every transition as the filter skips SUSPENDED.
-			// suspendedFrom marks the suspension as the NRF's, for a heart-beat to lift.
-			bson.M{"$set": bson.M{
-				"nfStatus":                     string(models.Nrf_NFMgmt_NFStatus_SUSPENDED),
-				nrf_context.SuspendedAtField:   now.Format(time.RFC3339),
-				nrf_context.SuspendedFromField: from,
-			}},
-			options.FindOneAndUpdate().SetReturnDocument(options.After),
-		).Decode(&raw)
-		if errors.Is(err, mongo.ErrNoDocuments) {
+		raw, err := p.Db().ClaimStaleNfProfile(ctx, query)
+		if errors.Is(err, db.ErrNotFound) {
 			break
 		}
 		if err != nil {
@@ -221,7 +189,7 @@ func (p *Processor) notifySubscribers(
 		payload = nil
 	}
 	nfInstanceUri := nrf_context.GetNfInstanceURI(nfProfile.NfInstanceId)
-	for _, target := range nrf_context.GetNotificationUri(nfProfile) {
+	for _, target := range nrf_context.GetNotificationUri(context.Background(), p.Db(), nfProfile) {
 		if pd := p.Consumer().SendNFStatusNotify(
 			event, nfInstanceUri, target.Uri, payload); pd != nil {
 			logger.NfmLog.Errorf("Notify %s failed: %+v", target.Uri, pd)
@@ -234,34 +202,18 @@ func (p *Processor) notifySubscribers(
 func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 	delay := factory.NrfConfig.GetHeartbeatDropDelay()
 	now := time.Now().UTC()
-	cutoff := now.Add(-time.Duration(delay) * time.Second).Format(time.RFC3339)
-
-	coll := nrf_context.NfProfileCollection()
+	cutoff := now.Add(-time.Duration(delay) * time.Second)
 
 	// SUSPENDED documents without suspendedAt (an older NRF, or an NF that suspended itself) start
 	// their clock now, so they are dropped one full delay later, never on sight.
-	if _, err := coll.UpdateMany(ctx,
-		bson.M{
-			"nfStatus":                   string(models.Nrf_NFMgmt_NFStatus_SUSPENDED),
-			nrf_context.SuspendedAtField: bson.M{"$exists": false},
-		},
-		bson.M{"$set": bson.M{nrf_context.SuspendedAtField: now.Format(time.RFC3339)}}); err != nil {
+	if err := p.Db().BackfillNfSuspensions(ctx, now); err != nil {
 		logger.NfmLog.Errorf("Backfill suspendedAt err: %+v", err)
 	}
 
 	var dropped []models.Nrf_NFMgmt_NFProfile
 	for i := 0; i < sweepBatchSize; i++ {
-		var raw map[string]interface{}
-		// The delete is the claim: with several replicas, subscribers hear DEREGISTERED once.
-		err := coll.FindOneAndDelete(ctx, bson.M{
-			"nfStatus":                   string(models.Nrf_NFMgmt_NFStatus_SUSPENDED),
-			nrf_context.SuspendedAtField: bson.M{"$lt": cutoff},
-			"$or": []bson.M{
-				{nrf_context.LastHeartBeatField: bson.M{"$lt": cutoff}},
-				{nrf_context.LastHeartBeatField: bson.M{"$exists": false}},
-			},
-		}).Decode(&raw)
-		if errors.Is(err, mongo.ErrNoDocuments) {
+		raw, err := p.Db().ClaimStaleSuspendedNfProfile(ctx, cutoff)
+		if errors.Is(err, db.ErrNotFound) {
 			break
 		}
 		if err != nil {
@@ -278,7 +230,7 @@ func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 			raw[nrf_context.SuspendedAtField], nfProfiles[0].NfType, nfProfiles[0].NfInstanceId)
 		// Right after the delete, not after the batch's notifications: a re-registration landing later
 		// keeps its own entry and certificate. Logged rather than propagated: no client waits on the sweep.
-		if err = removeDeregisteredState(&nfProfiles[0]); err != nil {
+		if err = p.removeDeregisteredState(&nfProfiles[0]); err != nil {
 			logger.NfmLog.Errorf("Drop urilist cleanup err: %+v", err)
 		}
 		dropped = append(dropped, nfProfiles[0])
@@ -287,7 +239,7 @@ func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 	forEachConcurrently(dropped, func(profile *models.Nrf_NFMgmt_NFProfile) {
 		// An instance registered again meanwhile notified REGISTERED; a DEREGISTERED sent now would land
 		// after it.
-		if registeredAgain(ctx, coll, profile.NfInstanceId) {
+		if p.registeredAgain(ctx, profile.NfInstanceId) {
 			return
 		}
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED, profile)
@@ -296,27 +248,26 @@ func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 
 // registeredAgain reports whether a profile with the instance's ID exists again. A failed read counts as
 // no: the drop happened, so subscribers must hear of it.
-func registeredAgain(ctx context.Context, coll *mongo.Collection, nfInstanceID string) bool {
-	return coll.FindOne(ctx, bson.M{"nfInstanceId": nfInstanceID}).Err() == nil
+func (p *Processor) registeredAgain(ctx context.Context, nfInstanceID string) bool {
+	exists, err := p.Db().NfProfileExists(ctx, nfInstanceID)
+	return err == nil && exists
 }
 
 // cleanUpDeregistered removes what the NRF keeps beside a deleted profile, then notifies DEREGISTERED.
 // Removing first keeps the window in which it can hit a re-registration short. Only the urilist error is
 // returned: certificate and notification failures are logged.
 func (p *Processor) cleanUpDeregistered(profile *models.Nrf_NFMgmt_NFProfile) error {
-	err := removeDeregisteredState(profile)
+	err := p.removeDeregisteredState(profile)
 	p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED, profile)
 	return err
 }
 
 // removeDeregisteredState removes the urilist entry and, with OAuth, the certificate of a deleted profile.
 // Only the urilist error is returned: a certificate failure is logged.
-func removeDeregisteredState(profile *models.Nrf_NFMgmt_NFProfile) error {
-	putData := bson.M{
-		"_link.item": bson.M{"href": nrf_context.GetNfInstanceURI(profile.NfInstanceId)},
-		"multi":      true,
-	}
-	pullErr := mongoapi.RestfulAPIPullOne("urilist", bson.M{"nfType": profile.NfType}, putData)
+func (p *Processor) removeDeregisteredState(profile *models.Nrf_NFMgmt_NFProfile) error {
+	pullErr := p.Db().RemoveUriFromList(
+		context.Background(), string(profile.NfType), nrf_context.GetNfInstanceURI(profile.NfInstanceId),
+	)
 	if factory.NrfConfig.GetOAuth() {
 		nfCertPath := oauth.GetNFCertPath(
 			factory.NrfConfig.GetCertBasePath(), string(profile.NfType), profile.NfInstanceId)
@@ -329,14 +280,10 @@ func removeDeregisteredState(profile *models.Nrf_NFMgmt_NFProfile) error {
 
 // recordHeartBeat stamps lastHeartBeat in fixed-width UTC RFC3339, so $lt order is time order. It also
 // re-stamps heartBeatTimer: the 200 response hands it to the NF, and the sweep holds the NF to it from then on.
-func recordHeartBeat(nfInstanceID string) error {
-	_, err := nrf_context.NfProfileCollection().UpdateOne(context.Background(),
-		bson.M{"nfInstanceId": nfInstanceID},
-		bson.M{"$set": bson.M{
-			nrf_context.LastHeartBeatField: time.Now().UTC().Format(time.RFC3339),
-			"heartBeatTimer":               int32(factory.NrfConfig.GetHeartbeatTimer()),
-		}})
-	return err
+func (p *Processor) recordHeartBeat(nfInstanceID string) error {
+	return p.Db().RecordNfHeartbeat(
+		context.Background(), nfInstanceID, factory.NrfConfig.GetHeartbeatTimer(), time.Now().UTC(),
+	)
 }
 
 type suspensionAction int
@@ -375,30 +322,19 @@ func suspensionActionAfter(profile map[string]interface{}, statusWritten bool) s
 // settleSuspension applies action to the stored suspension and updates profile to match. Each
 // write filters on the status it expects, so racing the sweep is safe in both orders. It reports
 // whether the update took the instance out of SUSPENDED.
-func settleSuspension(nfInstanceID string, action suspensionAction, profile map[string]interface{}) (bool, error) {
-	coll := nrf_context.NfProfileCollection()
-	suspended := string(models.Nrf_NFMgmt_NFStatus_SUSPENDED)
-
+func (p *Processor) settleSuspension(
+	nfInstanceID string, action suspensionAction, profile map[string]interface{},
+) (bool, error) {
+	ctx := context.Background()
 	switch action {
 	case suspensionClear:
-		result, err := coll.UpdateOne(context.Background(),
-			bson.M{"nfInstanceId": nfInstanceID, "nfStatus": bson.M{"$ne": suspended}},
-			bson.M{"$unset": bson.M{nrf_context.SuspendedAtField: "", nrf_context.SuspendedFromField: ""}})
-		return err == nil && result.ModifiedCount > 0, err
+		return p.Db().ClearNfSuspension(ctx, nfInstanceID)
 	case suspensionAdopt:
-		_, err := coll.UpdateOne(context.Background(),
-			bson.M{"nfInstanceId": nfInstanceID, "nfStatus": suspended},
-			bson.M{"$unset": bson.M{nrf_context.SuspendedFromField: ""}})
-		return false, err
+		return false, p.Db().AdoptNfSuspension(ctx, nfInstanceID)
 	case suspensionLift:
 		from, _ := profile[nrf_context.SuspendedFromField].(string)
-		result, err := coll.UpdateOne(context.Background(),
-			bson.M{"nfInstanceId": nfInstanceID, "nfStatus": suspended, nrf_context.SuspendedFromField: from},
-			bson.M{
-				"$set":   bson.M{"nfStatus": from},
-				"$unset": bson.M{nrf_context.SuspendedAtField: "", nrf_context.SuspendedFromField: ""},
-			})
-		if err == nil && result.MatchedCount > 0 {
+		lifted, err := p.Db().LiftNfSuspension(ctx, nfInstanceID, from)
+		if err == nil && lifted {
 			profile["nfStatus"] = from
 			return true, nil
 		}
@@ -411,7 +347,7 @@ func settleSuspension(nfInstanceID string, action suspensionAction, profile map[
 func (p *Processor) HandleNFDeregisterRequest(c *gin.Context, nfInstanceId string) {
 	logger.NfmLog.Infoln("Handle NFDeregisterRequest")
 
-	problemDetails := p.NFDeregisterProcedure(nfInstanceId)
+	problemDetails := p.NFDeregisterProcedure(c.Request.Context(), nfInstanceId)
 
 	if problemDetails != nil {
 		util.GinProblemJson(c, problemDetails)
@@ -435,7 +371,7 @@ func (p *Processor) HandleNFRegisterRequest(c *gin.Context, nfProfile *models.Nr
 func (p *Processor) HandleUpdateNFInstanceRequest(c *gin.Context, patchJSON []byte, nfInstanceID string) {
 	logger.NfmLog.Infoln("Handle UpdateNFInstanceRequest")
 
-	response, problemDetails := p.UpdateNFInstanceProcedure(nfInstanceID, patchJSON)
+	response, problemDetails := p.UpdateNFInstanceProcedure(c.Request.Context(), nfInstanceID, patchJSON)
 	if problemDetails != nil {
 		util.GinProblemJson(c, problemDetails)
 		return
@@ -450,7 +386,7 @@ func (p *Processor) HandleUpdateNFInstanceRequest(c *gin.Context, patchJSON []by
 func (p *Processor) HandleGetNFInstancesRequest(c *gin.Context, nfType string, limit int) {
 	logger.NfmLog.Infoln("Handle GetNFInstancesRequest")
 
-	response, problemDetails := p.GetNFInstancesProcedure(nfType, limit)
+	response, problemDetails := p.GetNFInstancesProcedure(c.Request.Context(), nfType, limit)
 	if response != nil {
 		logger.NfmLog.Traceln("GetNFInstances success")
 		c.JSON(http.StatusOK, response)
@@ -471,7 +407,7 @@ func (p *Processor) HandleGetNFInstancesRequest(c *gin.Context, nfType string, l
 func (p *Processor) HandleRemoveSubscriptionRequest(c *gin.Context, subscriptionID string) {
 	logger.NfmLog.Infoln("Handle RemoveSubscription")
 
-	p.RemoveSubscriptionProcedure(subscriptionID)
+	p.RemoveSubscriptionProcedure(c.Request.Context(), subscriptionID)
 
 	c.Status(http.StatusNoContent)
 }
@@ -483,7 +419,7 @@ func (p *Processor) HandleUpdateSubscriptionRequest(
 ) {
 	logger.NfmLog.Infoln("Handle UpdateSubscription")
 
-	response := p.UpdateSubscriptionProcedure(subscriptionID, patchJSON)
+	response := p.UpdateSubscriptionProcedure(c.Request.Context(), subscriptionID, patchJSON)
 	if response == nil {
 		c.Status(http.StatusNoContent)
 		return
@@ -497,7 +433,7 @@ func (p *Processor) HandleCreateSubscriptionRequest(
 ) {
 	logger.NfmLog.Infoln("Handle CreateSubscriptionRequest")
 
-	response, problemDetails := p.CreateSubscriptionProcedure(subscription)
+	response, problemDetails := p.CreateSubscriptionProcedure(c.Request.Context(), subscription)
 	if response != nil {
 		logger.NfmLog.Traceln("CreateSubscription success")
 		c.JSON(http.StatusCreated, response)
@@ -516,8 +452,9 @@ func (p *Processor) HandleCreateSubscriptionRequest(
 }
 
 func (p *Processor) CreateSubscriptionProcedure(
+	ctx context.Context,
 	subscription models.Nrf_NFMgmt_SubscriptionData,
-) (bson.M, *models.ProblemDetails) {
+) (db.Document, *models.ProblemDetails) {
 	subscriptionID, err := nrf_context.SetsubscriptionId()
 	if err != nil {
 		logger.NfmLog.Errorf("Unable to create subscription ID in CreateSubscriptionProcedure: %+v", err)
@@ -536,7 +473,7 @@ func (p *Processor) CreateSubscriptionProcedure(
 			Cause:  "CREATE_SUBSCRIPTION_ERROR",
 		}
 	}
-	putData := bson.M{}
+	putData := db.Document{}
 	err = json.Unmarshal(tmp, &putData)
 	if err != nil {
 		logger.NfmLog.Errorln("Unmarshal error in CreateSubscriptionProcedure: ", err)
@@ -547,10 +484,9 @@ func (p *Processor) CreateSubscriptionProcedure(
 	}
 
 	// TODO: need to store Condition !
-	existed, err := mongoapi.RestfulAPIPost("Subscriptions", bson.M{"subscriptionId": subscription.SubscriptionId},
-		putData) // subscription id not exist before
-	if err != nil || existed {
-		if err != nil {
+	err = p.Db().CreateSubscription(ctx, putData)
+	if err != nil {
+		if !errors.Is(err, db.ErrAlreadyExists) {
 			logger.NfmLog.Errorf("CreateSubscriptionProcedure err: %+v", err)
 		}
 		problemDetails := &models.ProblemDetails{
@@ -562,38 +498,26 @@ func (p *Processor) CreateSubscriptionProcedure(
 	return putData, nil
 }
 
-func (p *Processor) UpdateSubscriptionProcedure(subscriptionID string, patchJSON []byte) map[string]interface{} {
-	collName := "Subscriptions"
-	filter := bson.M{"subscriptionId": subscriptionID}
-
-	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
-		return nil
-	} else {
-		if response, err1 := mongoapi.RestfulAPIGetOne(collName, filter); err1 == nil {
-			return response
-		}
+func (p *Processor) UpdateSubscriptionProcedure(
+	ctx context.Context, subscriptionID string, patchJSON []byte,
+) map[string]interface{} {
+	response, err := p.Db().PatchSubscription(ctx, subscriptionID, patchJSON)
+	if err != nil {
 		return nil
 	}
+	return response
 }
 
-func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) {
-	collName := "Subscriptions"
-	filter := bson.M{"subscriptionId": subscriptionID}
-
-	if err := mongoapi.RestfulAPIDeleteMany(collName, filter); err != nil {
+func (p *Processor) RemoveSubscriptionProcedure(ctx context.Context, subscriptionID string) {
+	if err := p.Db().DeleteSubscription(ctx, subscriptionID); err != nil {
 		logger.NfmLog.Errorf("RemoveSubscriptionProcedure err: %+v", err)
 	}
 }
 
-func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_context.UriList, *models.ProblemDetails) {
-	collName := "urilist"
-	filter := bson.M{"nfType": nfType}
-	if nfType == "" {
-		// if the query parameter is not present, do not filter by nfType
-		filter = bson.M{}
-	}
-
-	ULs, err := mongoapi.RestfulAPIGetMany(collName, filter)
+func (p *Processor) GetNFInstancesProcedure(
+	ctx context.Context, nfType string, limit int,
+) (*nrf_context.UriList, *models.ProblemDetails) {
+	ULs, err := p.Db().ListUriLists(ctx, nfType)
 	if err != nil {
 		logger.NfmLog.Errorf("GetNFInstancesProcedure err: %+v", err)
 		problemDetail := &models.ProblemDetails{
@@ -628,11 +552,11 @@ func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_cont
 	return rspUriList, nil
 }
 
-func (p *Processor) NFDeregisterProcedure(nfInstanceID string) *models.ProblemDetails {
-	collName := nrf_context.NfProfileCollName
-	filter := bson.M{"nfInstanceId": nfInstanceID}
-
-	nfProfilesRaw, err := mongoapi.RestfulAPIGetMany(collName, filter)
+func (p *Processor) NFDeregisterProcedure(ctx context.Context, nfInstanceID string) *models.ProblemDetails {
+	nfProfilesRaw, err := p.Db().DeleteNfProfile(ctx, nfInstanceID)
+	if errors.Is(err, db.ErrNotFound) {
+		err = nil
+	}
 	if err != nil {
 		logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
 		problemDetail := &models.ProblemDetails{
@@ -643,20 +567,6 @@ func (p *Processor) NFDeregisterProcedure(nfInstanceID string) *models.ProblemDe
 		}
 		return problemDetail
 	}
-	const dbWaitTime = time.Duration(500) * time.Millisecond
-	time.Sleep(dbWaitTime)
-
-	if err = mongoapi.RestfulAPIDeleteMany(collName, filter); err != nil {
-		logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
-		problemDetail := &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-		return problemDetail
-	}
-
 	// nfProfile data for response
 	var nfProfiles []models.Nrf_NFMgmt_NFProfile
 	if err = timedecode.Decode(nfProfilesRaw, &nfProfiles); err != nil {
@@ -703,6 +613,7 @@ func nfProfileNotFound(nfInstanceID string) *models.ProblemDetails {
 }
 
 func (p *Processor) UpdateNFInstanceProcedure(
+	ctx context.Context,
 	nfInstanceID string,
 	patchJSON []byte,
 ) (map[string]interface{}, *models.ProblemDetails) {
@@ -711,11 +622,11 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		return nil, patchRejection(err)
 	}
 
-	collName := nrf_context.NfProfileCollName
-	filter := bson.M{"nfInstanceId": nfInstanceID}
-
 	// read the original NF profile from MongoDB
-	nf, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	nf, err := p.Db().GetNfProfile(ctx, nfInstanceID)
+	if errors.Is(err, db.ErrNotFound) {
+		err = nil
+	}
 	if err != nil {
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure err: %+v", err)
 		return nil, &models.ProblemDetails{
@@ -782,43 +693,35 @@ func (p *Processor) UpdateNFInstanceProcedure(
 
 	// The NFUpdate is the heart-beat (TS 29.510 clause 5.2.2.3.2). Stamp it before the patch stores
 	// REGISTERED, or a concurrent sweep could re-suspend the instance on its stale timestamp.
-	if err = recordHeartBeat(nfInstanceID); err != nil {
+	if err = p.recordHeartBeat(nfInstanceID); err != nil {
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure record heart-beat err: %+v", err)
 	}
 
-	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
-		// A profile deregistered since the first read fails the patch too; the NF must see 404.
-		if current, getErr := mongoapi.RestfulAPIGetOne(collName, filter); getErr == nil && current == nil {
-			logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
-			return nil, nfProfileNotFound(nfInstanceID)
-		}
-		logger.NfmLog.Errorf("UpdateNFInstanceProcedure err: %+v", err)
-		return nil, &models.ProblemDetails{
-			Title:  "Malformed request syntax",
-			Status: http.StatusBadRequest,
-			Detail: err.Error(),
-		}
-	}
 	original := nf
-	nf, err = mongoapi.RestfulAPIGetOne(collName, filter)
+	nf, err = p.Db().PatchNfProfile(ctx, nfInstanceID, patchJSON)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil, nfProfileNotFound(nfInstanceID)
+	}
 	if err != nil {
+		var patchErr *db.PatchError
+		if errors.As(err, &patchErr) {
+			if _, getErr := p.Db().GetNfProfile(ctx, nfInstanceID); errors.Is(getErr, db.ErrNotFound) {
+				return nil, nfProfileNotFound(nfInstanceID)
+			}
+			logger.NfmLog.Errorf("UpdateNFInstanceProcedure err: %+v", err)
+			return nil, &models.ProblemDetails{
+				Title: "Malformed request syntax", Status: http.StatusBadRequest, Detail: err.Error(),
+			}
+		}
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure err: %+v", err)
 		return nil, &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
+			Title: "System failure", Status: http.StatusInternalServerError, Detail: err.Error(), Cause: "SYSTEM_FAILURE",
 		}
-	}
-	// The instance can be deregistered between the writes above and this read.
-	if nf == nil {
-		logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
-		return nil, nfProfileNotFound(nfInstanceID)
 	}
 	// Any NFUpdate counts as a heart-beat: without the lift, a suspended instance that keeps sending
 	// load-only updates would stay SUSPENDED forever.
 	action := suspensionActionAfter(nf, nfStatusPatched(patchJSON))
-	suspensionEnded, err := settleSuspension(nfInstanceID, action, nf)
+	suspensionEnded, err := p.settleSuspension(nfInstanceID, action, nf)
 	if err != nil {
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure settle suspension err: %+v", err)
 	}
@@ -997,9 +900,10 @@ func nfStatusPatched(patchJSON []byte) bool {
 }
 
 func (p *Processor) GetNFInstanceProcedure(c *gin.Context, nfInstanceID string) {
-	collName := nrf_context.NfProfileCollName
-	filter := bson.M{"nfInstanceId": nfInstanceID}
-	response, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	response, err := p.Db().GetNfProfile(c.Request.Context(), nfInstanceID)
+	if errors.Is(err, db.ErrNotFound) {
+		err = nil
+	}
 	if err != nil {
 		logger.NfmLog.Errorf("GetNFInstanceProcedure err: %+v", err)
 		return
@@ -1017,6 +921,7 @@ func (p *Processor) GetNFInstanceProcedure(c *gin.Context, nfInstanceID string) 
 }
 
 func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NFMgmt_NFProfile) {
+	ctx := c.Request.Context()
 	logger.NfmLog.Traceln("[NRF] In NFRegisterProcedure")
 
 	if err := validateRegistration(nfProfile); err != nil {
@@ -1064,7 +969,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	}
 
 	// make location header
-	locationHeaderValue := nrf_context.SetLocationHeader(nfProfile)
+	locationHeaderValue := nrf_context.SetLocationHeader(ctx, p.Db(), nfProfile)
 	// Marshal nf to bson
 	tmp, err := json.Marshal(nf)
 	if err != nil {
@@ -1078,7 +983,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		util.GinProblemJson(c, problemDetails)
 		return
 	}
-	putData := bson.M{}
+	putData := db.Document{}
 	err = json.Unmarshal(tmp, &putData)
 	if err != nil {
 		logger.NfmLog.Errorln("Unmarshal error in NFRegisterProcedure: ", err)
@@ -1092,9 +997,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// set db info
-	collName := nrf_context.NfProfileCollName
 	nfInstanceId := nf.NfInstanceId
-	filter := bson.M{"nfInstanceId": nfInstanceId}
 
 	// The heart-beat window opens in the write that stores the status, so no sweep sees one
 	// without the other. putData stays the response body, without the bookkeeping field.
@@ -1102,7 +1005,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
 	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	existed, err := p.Db().PutNfProfile(ctx, nfInstanceId, stored)
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
@@ -1121,7 +1024,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 			action = suspensionAdopt
 		}
 		// Registration notifies in every case below.
-		if _, err = settleSuspension(nfInstanceId, action, nil); err != nil {
+		if _, err = p.settleSuspension(nfInstanceId, action, nil); err != nil {
 			logger.NfmLog.Errorf("NFRegisterProcedure settle suspension err: %+v", err)
 		}
 	}

@@ -9,6 +9,7 @@ linters:
     - asciicheck
     - bodyclose
     - dogsled
+    - depguard
     - godox
     - lll
     - misspell
@@ -18,6 +19,17 @@ linters:
     - unconvert
     - whitespace
   settings:
+    depguard:
+      rules:
+        db-boundary:
+          files:
+            - "!**/internal/db/mongodb/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: github.com/free5gc/util/mongoapi
+              desc: use internal/db.NrfDbOperation
+            - pkg: go.mongodb.org/mongo-driver
+              desc: MongoDB drivers belong in internal/db/mongodb
     staticcheck:
       checks:
         - all
