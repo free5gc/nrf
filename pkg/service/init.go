@@ -176,10 +176,21 @@ func (a *NrfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *NrfApp) Start() {
+	if err := a.StartWithError(); err != nil {
+		logger.InitLog.Error(err)
+	}
+}
+
+// StartWithError propagates mandatory database initialization failures to the CLI.
+func (a *NrfApp) StartWithError() error {
 	if err := mongoapi.SetMongoDB(factory.NrfConfig.Configuration.MongoDBName,
 		factory.NrfConfig.Configuration.MongoDBUrl); err != nil {
-		logger.InitLog.Errorf("SetMongoDB failed: %+v", err)
-		return
+		return err
+	}
+	if a.cfg.GetRegistrationAuthMode() == "mtls" {
+		if err := nrf_context.EnsureRegistrationIndex(a.ctx); err != nil {
+			return err
+		}
 	}
 
 	a.createNfProfileIndexes()
@@ -206,6 +217,7 @@ func (a *NrfApp) Start() {
 		}()
 	}
 	a.WaitRoutineStopped()
+	return nil
 }
 
 func (a *NrfApp) listenShutdownEvent() {
@@ -232,8 +244,6 @@ func (a *NrfApp) createNfProfileIndexes() {
 	indexes := []mongo.IndexModel{
 		// Discovery matches amfInfo.guamiList with $elemMatch; unindexed, every query scans the collection.
 		{Keys: bson.D{{Key: "amfInfo.guamiList", Value: 1}}},
-		// NF management looks instances up by nfInstanceId, several times per heart-beat.
-		{Keys: bson.D{{Key: "nfInstanceId", Value: 1}}},
 		// The heart-beat sweep lists the stored timers, then claims per timer; unindexed, each scans the collection.
 		{Keys: bson.D{
 			{Key: "nfStatus", Value: 1},
@@ -245,6 +255,13 @@ func (a *NrfApp) createNfProfileIndexes() {
 			{Key: nrf_context.SuspendedAtField, Value: 1},
 			{Key: nrf_context.LastHeartBeatField, Value: 1},
 		}},
+	}
+	// Legacy deployments retain the existing non-unique NF ID lookup index.
+	// In secure mode the mandatory unique index has already been created.
+	if a.cfg.GetRegistrationAuthMode() != "mtls" {
+		indexes = append(indexes, mongo.IndexModel{
+			Keys: bson.D{{Key: "nfInstanceId", Value: 1}},
+		})
 	}
 	// One at a time, so a conflict on one index does not block the others.
 	for _, index := range indexes {
