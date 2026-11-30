@@ -62,6 +62,10 @@ func validateNfProfile(nfProfile *models.Nrf_NFMgmt_NFProfile) error {
 		return fmt.Errorf("heartBeatTimer must be between %d and %d", minHeartBeatTimer, maxHeartBeatTimer)
 	}
 
+	// TS 29.510 6.1.6.2.2 NOTE 1: at least one of fqdn, ipv4Addresses or ipv6Addresses is present.
+	if nfProfile.Fqdn == "" && len(nfProfile.Ipv4Addresses) == 0 && len(nfProfile.Ipv6Addresses) == 0 {
+		return fmt.Errorf("at least one of fqdn, ipv4Addresses or ipv6Addresses is required")
+	}
 	if err := validateFqdns("", nfProfile.Fqdn, nfProfile.InterPlmnFqdn); err != nil {
 		return err
 	}

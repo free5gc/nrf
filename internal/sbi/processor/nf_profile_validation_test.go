@@ -9,9 +9,10 @@ import (
 
 func validTestNfProfile() models.Nrf_NFMgmt_NFProfile {
 	return models.Nrf_NFMgmt_NFProfile{
-		NfInstanceId: "11111111-1111-4111-8111-111111111111",
-		NfType:       models.Nrf_NFMgmt_NFType_AMF,
-		NfStatus:     models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		NfInstanceId:  "11111111-1111-4111-8111-111111111111",
+		NfType:        models.Nrf_NFMgmt_NFType_AMF,
+		NfStatus:      models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		Ipv4Addresses: []string{"127.0.0.18"},
 		NfServices: []models.Nrf_NFMgmt_NFService{
 			{
 				ServiceInstanceId: "namf-comm",
@@ -208,6 +209,62 @@ func TestValidateNfProfileFqdn(t *testing.T) {
 			tt.modify(&profile)
 			if err := validateTestProfile(t, profile); (err != nil) != tt.wantErr {
 				t.Fatalf("validate error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateNfProfileAddressing(t *testing.T) {
+	tests := []struct {
+		name    string
+		modify  func(*models.Nrf_NFMgmt_NFProfile)
+		wantErr bool
+	}{
+		{
+			name: "no addressing",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty address lists",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = []string{}
+				p.Ipv6Addresses = []string{}
+			},
+			wantErr: true,
+		},
+		{
+			name:   "ipv4Addresses only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {},
+		},
+		{
+			name: "ipv6Addresses only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+				p.Ipv6Addresses = []string{"2001:db8::1"}
+			},
+		},
+		{
+			name: "fqdn only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+				p.Fqdn = "amf.free5gc.org"
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := validTestNfProfile()
+			tt.modify(&profile)
+			err := validateTestProfile(t, profile)
+			if tt.wantErr && err == nil {
+				t.Fatal("expected profile without addressing to be rejected")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected profile to be accepted, got error: %v", err)
 			}
 		})
 	}
