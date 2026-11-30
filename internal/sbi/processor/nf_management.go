@@ -518,6 +518,18 @@ func (p *Processor) HandleCreateSubscriptionRequest(
 func (p *Processor) CreateSubscriptionProcedure(
 	subscription models.Nrf_NFMgmt_SubscriptionData,
 ) (bson.M, *models.ProblemDetails) {
+	if err := validateNotificationURI(subscription.NfStatusNotificationUri); err != nil {
+		return nil, &models.ProblemDetails{
+			Title:  "Malformed request syntax",
+			Status: http.StatusBadRequest,
+			Detail: "invalid nfStatusNotificationUri: " + err.Error(),
+			Cause:  "MANDATORY_IE_INCORRECT",
+			InvalidParams: []models.InvalidParam{
+				{Param: "nfStatusNotificationUri", Reason: err.Error()},
+			},
+		}
+	}
+
 	subscriptionID, err := nrf_context.SetsubscriptionId()
 	if err != nil {
 		logger.NfmLog.Errorf("Unable to create subscription ID in CreateSubscriptionProcedure: %+v", err)

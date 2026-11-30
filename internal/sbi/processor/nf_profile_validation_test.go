@@ -2,6 +2,7 @@ package processor
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/free5gc/openapi/models"
@@ -9,9 +10,10 @@ import (
 
 func validTestNfProfile() models.Nrf_NFMgmt_NFProfile {
 	return models.Nrf_NFMgmt_NFProfile{
-		NfInstanceId: "11111111-1111-4111-8111-111111111111",
-		NfType:       models.Nrf_NFMgmt_NFType_AMF,
-		NfStatus:     models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		NfInstanceId:  "11111111-1111-4111-8111-111111111111",
+		NfType:        models.Nrf_NFMgmt_NFType_AMF,
+		NfStatus:      models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		Ipv4Addresses: []string{"127.0.0.18"},
 		NfServices: []models.Nrf_NFMgmt_NFService{
 			{
 				ServiceInstanceId: "namf-comm",
@@ -210,5 +212,104 @@ func TestValidateNfProfileFqdn(t *testing.T) {
 				t.Fatalf("validate error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateNfProfileAddressing(t *testing.T) {
+	tests := []struct {
+		name    string
+		modify  func(*models.Nrf_NFMgmt_NFProfile)
+		wantErr bool
+	}{
+		{
+			name: "no addressing",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty address lists",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = []string{}
+				p.Ipv6Addresses = []string{}
+			},
+			wantErr: true,
+		},
+		{
+			name:   "ipv4Addresses only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {},
+		},
+		{
+			name: "ipv6Addresses only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+				p.Ipv6Addresses = []string{"2001:db8::1"}
+			},
+		},
+		{
+			name: "fqdn only",
+			modify: func(p *models.Nrf_NFMgmt_NFProfile) {
+				p.Ipv4Addresses = nil
+				p.Fqdn = "amf.free5gc.org"
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := validTestNfProfile()
+			tt.modify(&profile)
+			err := validateTestProfile(t, profile)
+			if tt.wantErr && err == nil {
+				t.Fatal("expected profile without addressing to be rejected")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected profile to be accepted, got error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateNotificationURI(t *testing.T) {
+	tests := []struct {
+		uri     string
+		wantErr bool
+	}{
+		{uri: "http://127.0.0.18:8000/namf-callback/v1/nf-status-notify"},
+		{uri: "https://amf.free5gc.org/callback"},
+		{uri: "http://[2001:db8::1]:8000/callback"},
+		{uri: "", wantErr: true},
+		{uri: "xYz8 random string", wantErr: true},
+		{uri: "notauri", wantErr: true},
+		{uri: "/relative/path", wantErr: true},
+		{uri: "ftp://127.0.0.1/callback", wantErr: true},
+		{uri: "http://", wantErr: true},
+		{uri: "http://bad host/callback", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.uri, func(t *testing.T) {
+			err := validateNotificationURI(tt.uri)
+			if tt.wantErr && err == nil {
+				t.Fatalf("expected %q to be rejected", tt.uri)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected %q to be accepted, got error: %v", tt.uri, err)
+			}
+		})
+	}
+}
+
+func TestCreateSubscriptionRejectsInvalidNotificationURI(t *testing.T) {
+	var p *Processor
+	rsp, problem := p.CreateSubscriptionProcedure(models.Nrf_NFMgmt_SubscriptionData{
+		NfStatusNotificationUri: "xYz8 random string",
+	})
+	if rsp != nil {
+		t.Fatal("expected no subscription to be created")
+	}
+	if problem == nil || problem.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 problem details, got %+v", problem)
 	}
 }
