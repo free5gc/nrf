@@ -2,6 +2,7 @@ package processor
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/free5gc/openapi/models"
@@ -267,5 +268,48 @@ func TestValidateNfProfileAddressing(t *testing.T) {
 				t.Fatalf("expected profile to be accepted, got error: %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateNotificationURI(t *testing.T) {
+	tests := []struct {
+		uri     string
+		wantErr bool
+	}{
+		{uri: "http://127.0.0.18:8000/namf-callback/v1/nf-status-notify"},
+		{uri: "https://amf.free5gc.org/callback"},
+		{uri: "http://[2001:db8::1]:8000/callback"},
+		{uri: "", wantErr: true},
+		{uri: "xYz8 random string", wantErr: true},
+		{uri: "notauri", wantErr: true},
+		{uri: "/relative/path", wantErr: true},
+		{uri: "ftp://127.0.0.1/callback", wantErr: true},
+		{uri: "http://", wantErr: true},
+		{uri: "http://bad host/callback", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.uri, func(t *testing.T) {
+			err := validateNotificationURI(tt.uri)
+			if tt.wantErr && err == nil {
+				t.Fatalf("expected %q to be rejected", tt.uri)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected %q to be accepted, got error: %v", tt.uri, err)
+			}
+		})
+	}
+}
+
+func TestCreateSubscriptionRejectsInvalidNotificationURI(t *testing.T) {
+	var p *Processor
+	rsp, problem := p.CreateSubscriptionProcedure(models.Nrf_NFMgmt_SubscriptionData{
+		NfStatusNotificationUri: "xYz8 random string",
+	})
+	if rsp != nil {
+		t.Fatal("expected no subscription to be created")
+	}
+	if problem == nil || problem.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 problem details, got %+v", problem)
 	}
 }

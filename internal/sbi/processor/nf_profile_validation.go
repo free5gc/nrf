@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -332,4 +333,23 @@ func validateRegistration(nfProfile *models.Nrf_NFMgmt_NFProfile) error {
 	proposal := *nfProfile
 	proposal.HeartBeatTimer = 0
 	return validateNfProfile(&proposal)
+}
+
+// validateNotificationURI checks that a callback URI is an absolute http(s) URI with a host.
+// TS 29.510 6.1.6.2.16 types nfStatusNotificationUri as Uri (TS 29.571: an RFC 3986 URI).
+func validateNotificationURI(uri string) error {
+	if uri == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	parsed, err := url.Parse(uri)
+	if err != nil {
+		return fmt.Errorf("not a valid URI: %w", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("scheme must be http or https")
+	}
+	if parsed.Hostname() == "" {
+		return fmt.Errorf("host is required")
+	}
+	return nil
 }
