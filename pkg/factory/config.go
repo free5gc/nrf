@@ -108,11 +108,15 @@ type Configuration struct {
 	NfInstanceId    string         `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
 	Sbi             *Sbi           `yaml:"sbi,omitempty" valid:"required"`
 	Metrics         *Metrics       `yaml:"metrics,omitempty" valid:"optional"`
-	MongoDBName     string         `yaml:"MongoDBName" valid:"required"`
-	MongoDBUrl      string         `yaml:"MongoDBUrl" valid:"required"`
+	MongoDB         *MongoDB       `yaml:"mongodb" valid:"required"`
 	Heartbeat       *Heartbeat     `yaml:"heartbeat,omitempty" valid:"optional"`
 	DefaultPlmnId   models.PlmnId  `yaml:"DefaultPlmnId" valid:"required"`
 	ServiceNameList []string       `yaml:"serviceNameList,omitempty" valid:"required"`
+}
+
+type MongoDB struct {
+	Name string `yaml:"name" valid:"required"`
+	Url  string `yaml:"url" valid:"required"`
 }
 
 // Heartbeat configures the NF Heart-Beat procedure (TS 29.510 clause 5.2.2.3.2): an instance silent for
