@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -60,7 +61,8 @@ func TestNFRegisterRejectsUnauthorizedBeforeDatabase(t *testing.T) {
 		URIs: []*url.URL{
 			{Scheme: "urn", Opaque: "uuid:" + otherID},
 		},
-		DNSNames: []string{"AMF"},
+		DNSNames:   []string{"amf.example.com"},
+		Extensions: []pkix.Extension{nfTypesTestExtension(t, "AMF")},
 	}
 
 	verifiedNonOwner := &tls.ConnectionState{

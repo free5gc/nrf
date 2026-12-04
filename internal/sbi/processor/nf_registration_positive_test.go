@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -90,8 +91,9 @@ func TestNFRegisterAuthorizedResponses(t *testing.T) {
 	require.NoError(t, err)
 
 	cert := &x509.Certificate{
-		URIs:     []*url.URL{identity},
-		DNSNames: []string{"AMF"},
+		URIs:       []*url.URL{identity},
+		DNSNames:   []string{"amf.example.com"},
+		Extensions: []pkix.Extension{nfTypesTestExtension(t, "AMF")},
 	}
 
 	// Simulated authenticated TLS state.

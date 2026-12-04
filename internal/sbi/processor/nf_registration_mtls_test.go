@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -72,8 +73,9 @@ func TestNFRegisterRealMTLSIdentity(t *testing.T) {
 			ExtKeyUsage: []x509.ExtKeyUsage{
 				x509.ExtKeyUsageClientAuth,
 			},
-			URIs:     []*url.URL{identity},
-			DNSNames: []string{nfType},
+			URIs:            []*url.URL{identity},
+			DNSNames:        []string{"nf.example.com"},
+			ExtraExtensions: []pkix.Extension{nfTypesTestExtension(t, nfType)},
 		}
 
 		der, err := x509.CreateCertificate(

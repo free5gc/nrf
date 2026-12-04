@@ -3,11 +3,26 @@ package processor
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 )
+
+func nfTypesTestExtension(t *testing.T, nfTypes ...string) pkix.Extension {
+	t.Helper()
+	items := make([]asn1.RawValue, 0, len(nfTypes))
+	for _, nfType := range nfTypes {
+		items = append(items, asn1.RawValue{Tag: asn1.TagIA5String, Bytes: []byte(nfType)})
+	}
+	der, err := asn1.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkix.Extension{Id: oidNFTypes, Value: der}
+}
 
 func TestRegistrationOwnerAuthorization(t *testing.T) {
 	const ownerID = "1c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
@@ -17,7 +32,8 @@ func TestRegistrationOwnerAuthorization(t *testing.T) {
 		URIs: []*url.URL{
 			{Scheme: "urn", Opaque: "uuid:" + ownerID},
 		},
-		DNSNames: []string{"AMF"},
+		DNSNames:   []string{"amf.example.com"},
+		Extensions: []pkix.Extension{nfTypesTestExtension(t, "AMF")},
 	}
 
 	verifiedOwner := &tls.ConnectionState{
@@ -72,7 +88,9 @@ func TestRegistrationOwnerAuthorization(t *testing.T) {
 		{
 			"Missing UUID SAN",
 			&tls.ConnectionState{
-				VerifiedChains: [][]*x509.Certificate{{{DNSNames: []string{"AMF"}}}},
+				VerifiedChains: [][]*x509.Certificate{{{
+					DNSNames: []string{"amf.example.com"}, Extensions: []pkix.Extension{nfTypesTestExtension(t, "AMF")},
+				}}},
 			},
 			ownerID, "AMF", http.StatusUnauthorized,
 		},
@@ -82,7 +100,8 @@ func TestRegistrationOwnerAuthorization(t *testing.T) {
 				VerifiedChains: [][]*x509.Certificate{
 					{
 						{
-							DNSNames: []string{"AMF"},
+							DNSNames:   []string{"amf.example.com"},
+							Extensions: []pkix.Extension{nfTypesTestExtension(t, "AMF")},
 							URIs: []*url.URL{
 								{Scheme: "urn", Opaque: "uuid:" + ownerID},
 								{Scheme: "urn", Opaque: "uuid:" + otherID},
