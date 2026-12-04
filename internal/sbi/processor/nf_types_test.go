@@ -29,10 +29,16 @@ func TestCertificateNFTypes(t *testing.T) {
 	tests := []testCase{
 		{"single", []pkix.Extension{nfTypesTestExtension(t, "AMF")}, []string{"AMF"}},
 		{"multiple", []pkix.Extension{valid}, []string{"AMF", "SMF"}},
-		{"ASCII order and underscore", []pkix.Extension{nfTypesTestExtension(t, "5G_EIR", "AMF", "AMF_A", "a")},
-			[]string{"5G_EIR", "AMF", "AMF_A", "a"}},
-		{"length boundaries", []pkix.Extension{nfTypesTestExtension(t, "!", strings.Repeat("Z", 32), "~")},
-			[]string{"!", strings.Repeat("Z", 32), "~"}},
+		{
+			"ASCII order and underscore",
+			[]pkix.Extension{nfTypesTestExtension(t, "5G_EIR", "AMF", "AMF_A", "a")},
+			[]string{"5G_EIR", "AMF", "AMF_A", "a"},
+		},
+		{
+			"length boundaries",
+			[]pkix.Extension{nfTypesTestExtension(t, "!", strings.Repeat("Z", 32), "~")},
+			[]string{"!", strings.Repeat("Z", 32), "~"},
+		},
 		{"missing", nil, nil},
 		{"wrong OID", []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3}, Value: valid.Value}}, nil},
 		{"duplicate OID", []pkix.Extension{valid, valid}, nil},

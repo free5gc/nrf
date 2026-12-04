@@ -92,7 +92,9 @@ func TestNFRegisterNFTypesRealMongo(t *testing.T) {
 		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 		resp, err := client.Do(req)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() {
+			require.NoError(t, resp.Body.Close())
+		}()
 		raw, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.Equal(t, 2, resp.ProtoMajor, string(raw))

@@ -176,31 +176,53 @@ func TestNFRegisterRouterRealMTLS(t *testing.T) {
 		modify                    func(*x509.Certificate)
 	}{
 		{name: "review A FQDN with AMF extension", id: registrationOwnerID, nfType: "AMF", status: http.StatusCreated},
-		{name: "review B DNS AMF cannot override SMF extension", id: registrationOwnerID, nfType: "SMF",
-			status: http.StatusForbidden, modify: func(c *x509.Certificate) { c.DNSNames = []string{"AMF"} }},
-		{name: "multiple authorized types", id: registrationOwnerID, nfType: "AMF", status: http.StatusCreated,
+		{
+			name: "review B DNS AMF cannot override SMF extension", id: registrationOwnerID, nfType: "SMF",
+			status: http.StatusForbidden, modify: func(c *x509.Certificate) { c.DNSNames = []string{"AMF"} },
+		},
+		{
+			name: "multiple authorized types", id: registrationOwnerID, nfType: "AMF", status: http.StatusCreated,
 			modify: func(c *x509.Certificate) {
 				c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "AF", "AMF", "SMF")}
-			}},
-		{name: "missing extension even with DNS AMF", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.DNSNames, c.ExtraExtensions = []string{"AMF"}, nil }},
-		{name: "empty extension", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t)} }},
-		{name: "malformed DER", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Value = []byte{0x30, 5, 0x16, 3, 'A'} }},
-		{name: "trailing data", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Value = append(c.ExtraExtensions[0].Value, 0) }},
-		{name: "duplicate NF types", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "AMF", "AMF")} }},
-		{name: "incorrect order", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "SMF", "AMF")} }},
-		{name: "invalid suffix after AMF", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
-			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "AMF", "SM F")} }},
+			},
+		},
+		{
+			name: "missing extension even with DNS AMF", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.DNSNames, c.ExtraExtensions = []string{"AMF"}, nil },
+		},
+		{
+			name: "empty extension", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t)} },
+		},
+		{
+			name: "malformed DER", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Value = []byte{0x30, 5, 0x16, 3, 'A'} },
+		},
+		{
+			name: "trailing data", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Value = append(c.ExtraExtensions[0].Value, 0) },
+		},
+		{
+			name: "duplicate NF types", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "AMF", "AMF")} },
+		},
+		{
+			name: "incorrect order", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "SMF", "AMF")} },
+		},
+		{
+			name: "invalid suffix after AMF", id: registrationOwnerID, nfType: "AMF", status: http.StatusForbidden,
+			modify: func(c *x509.Certificate) { c.ExtraExtensions = []pkix.Extension{registrationNFTypes(t, "AMF", "SM F")} },
+		},
 		{name: "case sensitive NF type", id: registrationOwnerID, nfType: "amf", status: http.StatusForbidden},
-		{name: "critical extension", id: registrationOwnerID, nfType: "AMF",
-			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Critical = true }},
-		{name: "duplicate extension OID", id: registrationOwnerID, nfType: "AMF",
-			modify: func(c *x509.Certificate) { c.ExtraExtensions = append(c.ExtraExtensions, c.ExtraExtensions[0]) }},
+		{
+			name: "critical extension", id: registrationOwnerID, nfType: "AMF",
+			modify: func(c *x509.Certificate) { c.ExtraExtensions[0].Critical = true },
+		},
+		{
+			name: "duplicate extension OID", id: registrationOwnerID, nfType: "AMF",
+			modify: func(c *x509.Certificate) { c.ExtraExtensions = append(c.ExtraExtensions, c.ExtraExtensions[0]) },
+		},
 		{name: "invalid certificate UUID", id: "not-a-uuid", nfType: "AMF", status: http.StatusUnauthorized},
 		{name: "other owner", id: "f7790e3e-b251-4dc5-9fa4-6efee9248a80", nfType: "AMF", status: http.StatusForbidden},
 		{name: "other type", id: registrationOwnerID, nfType: "SMF", status: http.StatusForbidden},
