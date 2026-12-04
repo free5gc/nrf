@@ -68,8 +68,7 @@ func action(cliCtx *cli.Context) error {
 	}
 	NRF = nrf
 
-	nrf.Start()
-	return nil
+	return nrf.StartWithError()
 }
 
 func initLogFile(logNfPath []string) (string, error) {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -19,7 +18,7 @@ import (
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/gin-gonic/gin"
-	"github.com/mitchellh/mapstructure"
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -586,7 +585,9 @@ func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) {
 }
 
 func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_context.UriList, *models.ProblemDetails) {
-	collName := "urilist"
+	// NfProfile is authoritative. Deriving the URI list avoids lost updates,
+	// stale URIs and a second collection commit during registration/deletion.
+	collName := nrf_context.NfProfileCollName
 	filter := bson.M{"nfType": nfType}
 	if nfType == "" {
 		// if the query parameter is not present, do not filter by nfType
@@ -604,23 +605,16 @@ func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_cont
 		}
 		return nil, problemDetail
 	}
-	logger.NfmLog.Infoln("ULs: ", ULs)
+	logger.NfmLog.Debugf("List NF instances: count=%d", len(ULs))
 	rspUriList := &nrf_context.UriList{}
 	for _, UL := range ULs {
-		originalUL := &nrf_context.UriList{}
-		if err = mapstructure.Decode(UL, originalUL); err != nil {
-			logger.NfmLog.Errorf("Decode error in GetNFInstancesProcedure: %+v", err)
-			problemDetail := &models.ProblemDetails{
-				Title:  "System failure",
-				Status: http.StatusInternalServerError,
-				Detail: err.Error(),
-				Cause:  "SYSTEM_FAILURE",
-			}
-			return nil, problemDetail
+		id, ok := UL["nfInstanceId"].(string)
+		if !ok || id == "" {
+			continue
 		}
-		rspUriList.Link.Item = append(rspUriList.Link.Item, originalUL.Link.Item...)
+		rspUriList.Link.Item = append(rspUriList.Link.Item, nrf_context.Item{Href: nrf_context.GetNfInstanceURI(id)})
 		if nfType != "" && rspUriList.NfType == "" {
-			rspUriList.NfType = originalUL.NfType
+			rspUriList.NfType = models.Nrf_NFMgmt_NFType(nfType)
 		}
 	}
 
@@ -1063,8 +1057,30 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 
-	// make location header
-	locationHeaderValue := nrf_context.SetLocationHeader(nfProfile)
+	// Legacy mode preserves anonymous NF registration for existing deployments.
+	// Enabling mtls explicitly requires a TLS-verified NF identity and ownership.
+	if factory.NrfConfig.GetRegistrationAuthMode() == "mtls" {
+		status := registrationAuthorizationStatus(c.Request.TLS, nf.NfInstanceId, string(nf.NfType))
+		if status != http.StatusOK {
+			logger.NfmLog.Warnf("Reject unauthorized NF registration: status=%d", status)
+			util.GinProblemJson(c, &models.ProblemDetails{
+				Title: http.StatusText(status), Status: int32(status),
+				Detail: "NF registration identity verification failed",
+			})
+			return
+		}
+	}
+	// TS 29.510 treats uppercase hexadecimal UUIDs as the same instance.
+	parsedID, parseErr := uuid.Parse(nf.NfInstanceId)
+	if parseErr != nil {
+		util.GinProblemJson(c, &models.ProblemDetails{Status: http.StatusBadRequest, Detail: "invalid NF Instance ID"})
+		return
+	}
+	nf.NfInstanceId = parsedID.String()
+
+	// Location is pure: registration must not mutate a second collection before
+	// the authoritative profile write commits.
+	locationHeaderValue := nrf_context.GetNfInstanceURI(nf.NfInstanceId)
 	// Marshal nf to bson
 	tmp, err := json.Marshal(nf)
 	if err != nil {
@@ -1092,9 +1108,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// set db info
-	collName := nrf_context.NfProfileCollName
 	nfInstanceId := nf.NfInstanceId
-	filter := bson.M{"nfInstanceId": nfInstanceId}
 
 	// The heart-beat window opens in the write that stores the status, so no sweep sees one
 	// without the other. putData stays the response body, without the bookkeeping field.
@@ -1102,42 +1116,39 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
 	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	existed, err := storeRegistration(c.Request.Context(), stored)
+	if errors.Is(err, errRegistrationTypeConflict) {
+		util.GinProblemJson(c, &models.ProblemDetails{
+			Title: http.StatusText(http.StatusForbidden), Status: http.StatusForbidden,
+			Detail: "registered NF type cannot be changed", Cause: "MODIFICATION_NOT_ALLOWED",
+		})
+		return
+	}
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
 			Title:  "System failure",
 			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
+			Detail: "NF profile persistence failed",
 			Cause:  "SYSTEM_FAILURE",
 		}
 		util.GinProblemJson(c, problemDetails)
 		return
 	}
-	// $set keeps the suspension bookkeeping of a profile stored before this PUT.
-	if existed {
-		action := suspensionClear
-		if nf.NfStatus == models.Nrf_NFMgmt_NFStatus_SUSPENDED {
-			action = suspensionAdopt
-		}
-		// Registration notifies in every case below.
-		if _, err = settleSuspension(nfInstanceId, action, nil); err != nil {
-			logger.NfmLog.Errorf("NFRegisterProcedure settle suspension err: %+v", err)
-		}
-	}
+	// Replacement clears obsolete suspension fields in the same write. URI
+	// lists are derived from NfProfile by GetNFInstancesProcedure, so a crash
+	// cannot commit a profile without its externally visible URI listing.
 
 	// The profile is stored: a dead subscriber must not fail the registration, or the NF retries forever.
 	if existed {
 		logger.NfmLog.Infoln("NFRegister NfProfile Update:", nfInstanceId)
-		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
-
-		// Profiles outlive NRF restarts, so one can outlast its certificate, and without it every access
-		// token request of the NF fails. Its re-registration is the moment to sign a new one.
-		if factory.NrfConfig.GetOAuth() && nfCertMissing(string(nf.NfType), nfInstanceId) {
-			if err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId); err != nil {
+		if factory.NrfConfig.GetRegistrationAuthMode() != "mtls" &&
+			factory.NrfConfig.GetOAuth() && nfCertMissing(string(nf.NfType), nfInstanceId) {
+			if err := nrf_context.SignNFCert(string(nf.NfType), nfInstanceId); err != nil {
 				logger.NfmLog.Warnln(err)
 			}
 		}
+		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
 
 		c.Writer.Header().Add("Location", locationHeaderValue)
 		c.JSON(http.StatusOK, putData)
@@ -1147,10 +1158,10 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_REGISTERED, &nf)
 		c.Writer.Header().Add("Location", locationHeaderValue)
 
-		if factory.NrfConfig.GetOAuth() {
-			// Generate NF's pubkey certificate with root certificate
-			err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId)
-			if err != nil {
+		// Legacy deployments retain the existing post-registration OAuth certificate
+		// issuance; mTLS deployments use pre-provisioned NF identities instead.
+		if factory.NrfConfig.GetRegistrationAuthMode() != "mtls" && factory.NrfConfig.GetOAuth() {
+			if err := nrf_context.SignNFCert(string(nf.NfType), nfInstanceId); err != nil {
 				logger.NfmLog.Warnln(err)
 			}
 		}
@@ -1159,7 +1170,8 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	}
 }
 
+// nfCertMissing preserves the legacy OAuth certificate renewal behavior.
 func nfCertMissing(nfType, nfInstanceID string) bool {
 	_, err := os.Stat(oauth.GetNFCertPath(factory.NrfConfig.GetCertBasePath(), nfType, nfInstanceID))
-	return errors.Is(err, fs.ErrNotExist)
+	return errors.Is(err, os.ErrNotExist)
 }
