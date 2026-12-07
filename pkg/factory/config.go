@@ -7,6 +7,7 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -101,15 +102,44 @@ type Info struct {
 	Description string `yaml:"description,omitempty" valid:"type(string)"`
 }
 
+type DbConfig struct {
+	Type       string            `yaml:"type" valid:"required,in(mongodb|postgresql)"`
+	Mongodb    *MongodbConfig    `yaml:"mongodb,omitempty" valid:"optional"`
+	Postgresql *PostgresqlConfig `yaml:"postgresql,omitempty" valid:"optional"`
+}
+
+// PostgresqlConfig uses a connection URL containing the database name and TLS settings.
+type PostgresqlConfig struct {
+	Url string `yaml:"url" valid:"required"`
+}
+
+func (c *PostgresqlConfig) Validate() error {
+	if c == nil {
+		return fmt.Errorf("db.postgresql is required for postgresql")
+	}
+	u, err := url.Parse(c.Url)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") ||
+		u.Hostname() == "" || u.Path == "" || u.Path == "/" {
+		return fmt.Errorf("db.postgresql.url must be a postgres:// or postgresql:// URL with a host and database")
+	}
+	return nil
+}
+
+type MongodbConfig struct {
+	Name string `yaml:"name" valid:"type(string),required"`
+	Url  string `yaml:"url" valid:"requrl,required"`
+}
+
 type Configuration struct {
+	Db              *DbConfig      `yaml:"db,omitempty" valid:"optional"`
 	ReadIdleTimeout *time.Duration `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout     *time.Duration `yaml:"pingTimeout,omitempty" valid:"optional"`
 	IdleTimeout     *time.Duration `yaml:"idleTimeout,omitempty" valid:"optional"`
 	NfInstanceId    string         `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
 	Sbi             *Sbi           `yaml:"sbi,omitempty" valid:"required"`
 	Metrics         *Metrics       `yaml:"metrics,omitempty" valid:"optional"`
-	MongoDBName     string         `yaml:"MongoDBName" valid:"required"`
-	MongoDBUrl      string         `yaml:"MongoDBUrl" valid:"required"`
+	MongoDBName     string         `yaml:"MongoDBName" valid:"optional"`
+	MongoDBUrl      string         `yaml:"MongoDBUrl" valid:"optional"`
 	Heartbeat       *Heartbeat     `yaml:"heartbeat,omitempty" valid:"optional"`
 	DefaultPlmnId   models.PlmnId  `yaml:"DefaultPlmnId" valid:"required"`
 	ServiceNameList []string       `yaml:"serviceNameList,omitempty" valid:"required"`
@@ -131,6 +161,9 @@ type Logger struct {
 }
 
 func (c *Configuration) validate() (bool, error) {
+	if _, err := c.ResolveDbConfig(); err != nil {
+		return false, govalidator.Errors{err}
+	}
 	// OAuth-enabled NRF identity is resolved during context initialization so
 	// it can be recovered from an existing NRF certificate URI SAN.
 	if c.NfInstanceId == "" && (c.Sbi == nil || !c.Sbi.OAuth) {
@@ -658,4 +691,32 @@ func (c *Config) GetTLSVerify() bool {
 	defer c.RUnlock()
 	return c.Configuration != nil && c.Configuration.Sbi != nil &&
 		c.Configuration.Sbi.Cert != nil && c.Configuration.Sbi.Cert.Verify
+}
+
+// ResolveDbConfig validates the new block, or falls back only when it is absent.
+func (c *Configuration) ResolveDbConfig() (*DbConfig, error) {
+	cfg := c.Db
+	if cfg == nil {
+		cfg = &DbConfig{Type: "mongodb", Mongodb: &MongodbConfig{Name: c.MongoDBName, Url: c.MongoDBUrl}}
+	}
+	switch cfg.Type {
+	case "postgresql":
+		if err := cfg.Postgresql.Validate(); err != nil {
+			return nil, err
+		}
+		return cfg, nil
+	case "mongodb":
+	default:
+		return nil, fmt.Errorf("unsupported db type %q", cfg.Type)
+	}
+	if cfg.Mongodb == nil {
+		return nil, fmt.Errorf("db.mongodb is required for mongodb")
+	}
+	if _, err := govalidator.ValidateStruct(cfg); err != nil {
+		return nil, err
+	}
+	if _, err := govalidator.ValidateStruct(cfg.Mongodb); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }

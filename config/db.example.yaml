@@ -1,0 +1,9 @@
+# Merge this db block into the existing NRF configuration.
+# Keep the existing SBI, OAuth, certificate, PLMN, service and logger settings.
+configuration:
+  db:
+    type: mongodb
+    mongodb:
+      name: free5gc
+      url: mongodb://127.0.0.1:27017
+  # MongoDBName / MongoDBUrl are supported for one release when db is absent.

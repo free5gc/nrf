@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"sync/atomic"
@@ -122,7 +123,7 @@ func TestUpdateNFInstanceRejection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// The patch is checked before any database access.
-			_, problemDetails := (&Processor{}).UpdateNFInstanceProcedure("nf-1", []byte(tt.patch))
+			_, problemDetails := (&Processor{}).UpdateNFInstanceProcedure(context.Background(), "nf-1", []byte(tt.patch))
 			require.NotNil(t, problemDetails)
 			if tt.forbidden {
 				assert.EqualValues(t, http.StatusForbidden, problemDetails.Status)

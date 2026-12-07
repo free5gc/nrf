@@ -1,4 +1,4 @@
-package util
+package mongodb
 
 import (
 	"encoding/json"

@@ -19,14 +19,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/db"
 	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
-	"github.com/free5gc/util/mongoapi"
 )
 
 // Exercise the issuer against the public verifier, and inspect wire claims with
@@ -159,23 +157,17 @@ func TestVerifiedClientCertificate(t *testing.T) {
 	}
 }
 
-// Mock only MongoDB responses; exercise the handler, scope checks and real JWT signing.
+// Mock only the database interface; exercise the handler, scope checks and real JWT signing.
 // VerifiedChains models the result of TLS verification, not the handshake itself.
 func TestAccessTokenRequesterIdentity(t *testing.T) {
 	const consumerID = "1c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
 	const otherID = "8203c57d-1b64-4124-8953-d480614f9b8e"
 	const issuer = "85eb217f-b989-4039-b445-ee5d77dc4ff2"
-	savedConfig, savedContext, savedClient := factory.NrfConfig, *nrf_context.GetSelf(), mongoapi.Client
+	savedConfig, savedContext := factory.NrfConfig, *nrf_context.GetSelf()
 	t.Cleanup(func() {
 		factory.NrfConfig = savedConfig
 		*nrf_context.GetSelf() = savedContext
-		mongoapi.Client = savedClient
 	})
-	// Initialize mongoapi's database name, then replace its client with the driver's mock.
-	mongoapi.Client = nil
-	require.NoError(t, mongoapi.SetMongoDB("nrf_oauth_test", "mongodb://127.0.0.1:1"))
-	require.NoError(t, mongoapi.Client.Disconnect(context.Background()))
-
 	dir := t.TempDir()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -200,7 +192,6 @@ func TestAccessTokenRequesterIdentity(t *testing.T) {
 		PeerCertificates: []*x509.Certificate{cert},
 		VerifiedChains:   chains,
 	}
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
 	for _, tc := range []struct {
 		name, scheme, requester string
 		state                   *tls.ConnectionState
@@ -219,8 +210,7 @@ func TestAccessTokenRequesterIdentity(t *testing.T) {
 		},
 		{"HTTP preserves legacy certificate lookup", "http", otherID, nil, http.StatusOK, 1},
 	} {
-		mt.Run(tc.name, func(mt *mtest.T) {
-			mongoapi.Client = mt.Client
+		t.Run(tc.name, func(mt *testing.T) {
 			factory.NrfConfig = &factory.Config{Configuration: &factory.Configuration{
 				Sbi:             &factory.Sbi{Scheme: tc.scheme, OAuth: true, NfCertBasePath: dir},
 				ServiceNameList: []string{"nnrf-disc"},
@@ -228,20 +218,20 @@ func TestAccessTokenRequesterIdentity(t *testing.T) {
 			*nrf_context.GetSelf() = nrf_context.NRFContext{
 				NrfNfProfile: models.Nrf_NFMgmt_NFProfile{NfInstanceId: issuer}, NrfPrivKey: key, RootCert: root,
 			}
-			// Both A and B have a valid profile; an identity mismatch must fail before querying it.
-			mt.AddMockResponses(mtest.CreateCursorResponse(0, "nrf_oauth_test.NfProfile", mtest.FirstBatch,
-				bson.D{{Key: "nfInstanceId", Value: tc.requester}, {Key: "nfType", Value: "AMF"}}))
+			p, store := dbTestProcessor(mt)
+			if tc.wantQueries > 0 {
+				store.EXPECT().GetNfProfile(context.Background(), tc.requester).
+					Return(db.Document{"nfInstanceId": tc.requester, "nfType": "AMF"}, nil)
+			}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/oauth2/token", nil)
 			c.Request.TLS = tc.state
-			p := &Processor{}
 			p.HandleAccessTokenRequest(c, models.Nrf_AccTok_AccessTokenReq{
 				Grant_type: "client_credentials", NfInstanceId: tc.requester,
 				NfType: models.Nrf_NFMgmt_NFType_AMF, TargetNfType: models.Nrf_NFMgmt_NFType_NRF, Scope: "nnrf-disc",
 			})
 			require.Equal(mt, tc.wantStatus, recorder.Code, recorder.Body.String())
-			require.Len(mt, mt.GetAllStartedEvents(), tc.wantQueries)
 			if tc.wantStatus != http.StatusOK {
 				var response models.Nrf_AccTok_AccessTokenErr
 				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &response))

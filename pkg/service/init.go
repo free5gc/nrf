@@ -10,10 +10,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/db"
+	"github.com/free5gc/nrf/internal/db/dbfactory"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/nrf/internal/sbi"
 	"github.com/free5gc/nrf/internal/sbi/consumer"
@@ -23,7 +23,6 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
-	"github.com/free5gc/util/mongoapi"
 )
 
 var NRF *NrfApp
@@ -31,6 +30,7 @@ var NRF *NrfApp
 var _ app.App = &NrfApp{}
 
 type NrfApp struct {
+	db     db.NrfDbOperation
 	cfg    *factory.Config
 	nrfCtx *nrf_context.NRFContext
 
@@ -58,7 +58,26 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Nr
 	nrf.SetLogLevel(cfg.GetLogLevel())
 	nrf.SetReportCaller(cfg.GetLogReportCaller())
 
-	err := nrf_context.InitNrfContext()
+	dbCfg, err := cfg.Configuration.ResolveDbConfig()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Configuration.Db == nil {
+		logger.InitLog.Warn("MongoDBName/MongoDBUrl are deprecated; use configuration.db")
+	}
+	nrf.db, err = dbfactory.NewNrfDb(ctx, dbCfg)
+	if err != nil {
+		return nil, err
+	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			if closeErr := nrf.db.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				logger.InitLog.Errorf("Close DB after initialization failure: %+v", closeErr)
+			}
+		}
+	}()
+	err = nrf_context.InitNrfContext()
 	if err != nil {
 		logger.InitLog.Errorln(err)
 		return nrf, err
@@ -93,6 +112,7 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Nr
 		}
 	}
 
+	initialized = true
 	NRF = nrf
 
 	return nrf, nil
@@ -176,14 +196,6 @@ func (a *NrfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *NrfApp) Start() {
-	if err := mongoapi.SetMongoDB(factory.NrfConfig.Configuration.MongoDBName,
-		factory.NrfConfig.Configuration.MongoDBUrl); err != nil {
-		logger.InitLog.Errorf("SetMongoDB failed: %+v", err)
-		return
-	}
-
-	a.createNfProfileIndexes()
-
 	logger.InitLog.Infoln("Server starting")
 
 	a.wg.Add(1)
@@ -223,35 +235,6 @@ func (a *NrfApp) listenShutdownEvent() {
 
 func (a *NrfApp) Terminate() {
 	a.cancel()
-}
-
-// createNfProfileIndexes indexes the NfProfile lookups. Creation is idempotent, and a missing
-// index only costs performance, so a failure is logged and not fatal.
-func (a *NrfApp) createNfProfileIndexes() {
-	coll := nrf_context.NfProfileCollection()
-	indexes := []mongo.IndexModel{
-		// Discovery matches amfInfo.guamiList with $elemMatch; unindexed, every query scans the collection.
-		{Keys: bson.D{{Key: "amfInfo.guamiList", Value: 1}}},
-		// NF management looks instances up by nfInstanceId, several times per heart-beat.
-		{Keys: bson.D{{Key: "nfInstanceId", Value: 1}}},
-		// The heart-beat sweep lists the stored timers, then claims per timer; unindexed, each scans the collection.
-		{Keys: bson.D{
-			{Key: "nfStatus", Value: 1},
-			{Key: "heartBeatTimer", Value: 1},
-			{Key: nrf_context.LastHeartBeatField, Value: 1},
-		}},
-		{Keys: bson.D{
-			{Key: "nfStatus", Value: 1},
-			{Key: nrf_context.SuspendedAtField, Value: 1},
-			{Key: nrf_context.LastHeartBeatField, Value: 1},
-		}},
-	}
-	// One at a time, so a conflict on one index does not block the others.
-	for _, index := range indexes {
-		if _, err := coll.Indexes().CreateOne(a.ctx, index); err != nil {
-			logger.InitLog.Warnf("Create NfProfile index %v failed: %+v", index.Keys, err)
-		}
-	}
 }
 
 // sweepStaleNfProfiles suspends silent instances and, after the startup grace, drops long-SUSPENDED
@@ -318,4 +301,10 @@ func (a *NrfApp) terminateProcedure() {
 func (a *NrfApp) WaitRoutineStopped() {
 	a.wg.Wait()
 	logger.InitLog.Infof("NRF App terminated")
+	// All serving/sweep goroutines must finish before the shared connection closes.
+	if err := a.db.Close(context.WithoutCancel(a.ctx)); err != nil {
+		logger.MainLog.Errorf("Close DB failed: %+v", err)
+	}
 }
+
+func (a *NrfApp) Db() db.NrfDbOperation { return a.db }
