@@ -588,7 +588,11 @@ func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_cont
 	if err != nil {
 		return nil, nfListFailure(err)
 	}
-	defer cursor.Close(ctx)
+	defer func() {
+		if closeErr := cursor.Close(ctx); closeErr != nil {
+			logger.NfmLog.Warnf("Close NF list cursor: %v", closeErr)
+		}
+	}()
 
 	response := &nrf_context.UriList{}
 	// Count all distinct matches, even when limiting the returned items. No second

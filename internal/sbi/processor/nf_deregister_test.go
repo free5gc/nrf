@@ -49,8 +49,11 @@ func noSubscriberBatch() bson.D {
 }
 
 func testProfile(id, nfType, status string) bson.D {
-	return bson.D{{Key: "nfInstanceId", Value: id}, {Key: "nfType", Value: nfType},
-		{Key: "nfStatus", Value: status}}
+	return bson.D{
+		{Key: "nfInstanceId", Value: id},
+		{Key: "nfType", Value: nfType},
+		{Key: "nfStatus", Value: status},
+	}
 }
 
 func assertCollections(mt *mtest.T, expected ...string) {
@@ -74,11 +77,32 @@ func TestNFDeregisterSingleSource(t *testing.T) {
 		status    int
 		commands  []string
 	}{
-		{"success", []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), noSubscriberBatch(), noSubscriberBatch()}, http.StatusNoContent, []string{"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions"}},
-		{"already missing", []bson.D{profileBatch()}, http.StatusNotFound, []string{"find:NfProfile"}},
-		{"concurrent delete", []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})}, http.StatusNotFound, []string{"find:NfProfile", "delete:NfProfile"}},
-		{"lookup failure", []bson.D{failure}, http.StatusInternalServerError, []string{"find:NfProfile"}},
-		{"delete failure", []bson.D{profile, failure}, http.StatusInternalServerError, []string{"find:NfProfile", "delete:NfProfile"}},
+		{
+			name: "success",
+			responses: []bson.D{
+				profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+				noSubscriberBatch(), noSubscriberBatch(),
+			},
+			status:   http.StatusNoContent,
+			commands: []string{"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+		},
+		{
+			name: "already missing", responses: []bson.D{profileBatch()},
+			status: http.StatusNotFound, commands: []string{"find:NfProfile"},
+		},
+		{
+			name:      "concurrent delete",
+			responses: []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})},
+			status:    http.StatusNotFound, commands: []string{"find:NfProfile", "delete:NfProfile"},
+		},
+		{
+			name: "lookup failure", responses: []bson.D{failure},
+			status: http.StatusInternalServerError, commands: []string{"find:NfProfile"},
+		},
+		{
+			name: "delete failure", responses: []bson.D{profile, failure},
+			status: http.StatusInternalServerError, commands: []string{"find:NfProfile", "delete:NfProfile"},
+		},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			mongoapi.Client = mt.Client
@@ -117,10 +141,16 @@ func TestNFListSingleSource(t *testing.T) {
 		records      []bson.D
 		expected     string
 	}{
-		{"all registered profiles", "", 0, []bson.D{a, b}, `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`},
+		{
+			name: "all registered profiles", records: []bson.D{a, b},
+			expected: `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
+		},
 		{"type filter", "SMF", 0, []bson.D{b}, `{"_links":{"item":[{"href":"` + bURL + `"}]},"totalItemCount":1}`},
 		{"limit keeps total", "", 1, []bson.D{a, b}, `{"_links":{"item":[{"href":"` + aURL + `"}]},"totalItemCount":2}`},
-		{"deduplicates legacy records", "", 0, []bson.D{a, a, b}, `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`},
+		{
+			name: "deduplicates legacy records", records: []bson.D{a, a, b},
+			expected: `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
+		},
 		{"empty", "", 0, nil, `{"totalItemCount":0}`},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
@@ -143,7 +173,9 @@ func TestNFListSingleSource(t *testing.T) {
 	}
 	mt.Run("database failure is not empty success", func(mt *mtest.T) {
 		mongoapi.Client = mt.Client
-		mt.AddMockResponses(mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"}))
+		mt.AddMockResponses(mtest.CreateCommandErrorResponse(mtest.CommandError{
+			Code: 2, Message: "injected database failure",
+		}))
 		list, problem := p.GetNFInstancesProcedure("", 0)
 		require.Nil(mt, list)
 		require.EqualValues(mt, http.StatusInternalServerError, problem.Status)
@@ -169,8 +201,23 @@ func TestNFRegisterSingleSource(t *testing.T) {
 		status    int
 		commands  []string
 	}{
-		{"success", []bson.D{profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), noSubscriberBatch(), noSubscriberBatch()}, http.StatusCreated, []string{"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions"}},
-		{"failed insert", []bson.D{profileBatch(), mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"})}, http.StatusInternalServerError, []string{"find:NfProfile", "insert:NfProfile"}},
+		{
+			name: "success",
+			responses: []bson.D{
+				profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+				noSubscriberBatch(), noSubscriberBatch(),
+			},
+			status:   http.StatusCreated,
+			commands: []string{"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+		},
+		{
+			name: "failed insert",
+			responses: []bson.D{
+				profileBatch(),
+				mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"}),
+			},
+			status: http.StatusInternalServerError, commands: []string{"find:NfProfile", "insert:NfProfile"},
+		},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			mongoapi.Client = mt.Client

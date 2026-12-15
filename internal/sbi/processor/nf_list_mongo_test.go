@@ -87,7 +87,8 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	require.Equal(t, nrf_context.GetNfInstanceURI(listTestID), rec.Header().Get("Location"))
 
 	// A still-registered but suspended profile is part of NFListRetrieval.
-	old := time.Now().UTC().Add(-time.Duration(factory.NrfConfig.GetHeartbeatDropDelay()+60) * time.Second).Format(time.RFC3339)
+	dropDelay := time.Duration(factory.NrfConfig.GetHeartbeatDropDelay()+60) * time.Second
+	old := time.Now().UTC().Add(-dropDelay).Format(time.RFC3339)
 	_, err = nrf_context.NfProfileCollection().InsertOne(ctx, bson.M{
 		"nfInstanceId": listTestOtherID, "nfType": "SMF", "nfStatus": "SUSPENDED",
 		nrf_context.SuspendedAtField: old, nrf_context.LastHeartBeatField: old,
