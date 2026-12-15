@@ -1,0 +1,210 @@
+package processor
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+
+	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/pkg/factory"
+	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/util/mongoapi"
+)
+
+const (
+	listTestDB      = "nrf_single_source_test"
+	listTestID      = "1c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
+	listTestOtherID = "2c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
+)
+
+func setupSingleSourceMock(t *testing.T) *mtest.T {
+	t.Helper()
+	savedConfig, savedClient := factory.NrfConfig, mongoapi.Client
+	t.Cleanup(func() {
+		factory.NrfConfig = savedConfig
+		mongoapi.Client = savedClient
+	})
+	mongoapi.Client = nil
+	require.NoError(t, mongoapi.SetMongoDB(listTestDB, "mongodb://127.0.0.1:1"))
+	require.NoError(t, mongoapi.Client.Disconnect(context.Background()))
+	factory.NrfConfig = &factory.Config{Configuration: &factory.Configuration{
+		MongoDBName: listTestDB,
+		Sbi:         &factory.Sbi{Scheme: "http", RegisterIPv4: "127.0.0.1", Port: 8000},
+	}}
+	return mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+}
+
+func profileBatch(records ...bson.D) bson.D {
+	return mtest.CreateCursorResponse(0, listTestDB+".NfProfile", mtest.FirstBatch, records...)
+}
+
+func noSubscriberBatch() bson.D {
+	return mtest.CreateCursorResponse(0, listTestDB+".Subscriptions", mtest.FirstBatch)
+}
+
+func testProfile(id, nfType, status string) bson.D {
+	return bson.D{{Key: "nfInstanceId", Value: id}, {Key: "nfType", Value: nfType},
+		{Key: "nfStatus", Value: status}}
+}
+
+func assertCollections(mt *mtest.T, expected ...string) {
+	mt.Helper()
+	events := mt.GetAllStartedEvents()
+	var collections []string
+	for _, event := range events {
+		collections = append(collections, event.CommandName+":"+event.Command.Lookup(event.CommandName).StringValue())
+	}
+	require.Equal(mt, expected, collections)
+}
+
+func TestNFDeregisterSingleSource(t *testing.T) {
+	mt := setupSingleSourceMock(t)
+	p := &Processor{}
+	profile := profileBatch(testProfile(listTestID, "AMF", "REGISTERED"))
+	failure := mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"})
+	for _, tc := range []struct {
+		name      string
+		responses []bson.D
+		status    int
+		commands  []string
+	}{
+		{"success", []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), noSubscriberBatch(), noSubscriberBatch()}, http.StatusNoContent, []string{"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions"}},
+		{"already missing", []bson.D{profileBatch()}, http.StatusNotFound, []string{"find:NfProfile"}},
+		{"concurrent delete", []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})}, http.StatusNotFound, []string{"find:NfProfile", "delete:NfProfile"}},
+		{"lookup failure", []bson.D{failure}, http.StatusInternalServerError, []string{"find:NfProfile"}},
+		{"delete failure", []bson.D{profile, failure}, http.StatusInternalServerError, []string{"find:NfProfile", "delete:NfProfile"}},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(tc.responses...)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			p.HandleNFDeregisterRequest(c, listTestID)
+			c.Writer.WriteHeaderNow()
+			require.Equal(mt, tc.status, rec.Code)
+			if tc.status == http.StatusNoContent {
+				require.Empty(mt, rec.Body.String())
+			} else {
+				require.Contains(mt, rec.Header().Get("Content-Type"), "application/problem+json")
+				if tc.status == http.StatusInternalServerError {
+					require.Contains(mt, rec.Body.String(), "SYSTEM_FAILURE")
+				} else {
+					require.NotContains(mt, rec.Body.String(), "RESOURCE_URI_STRUCTURE_NOT_FOUND")
+				}
+			}
+			assertCollections(mt, tc.commands...)
+		})
+	}
+}
+
+func TestNFListSingleSource(t *testing.T) {
+	mt := setupSingleSourceMock(t)
+	p := &Processor{}
+	a := testProfile(listTestID, "AMF", "REGISTERED")
+	b := testProfile(listTestOtherID, "SMF", "SUSPENDED")
+	aURL := nrf_context.GetNfInstanceURI(listTestID)
+	bURL := nrf_context.GetNfInstanceURI(listTestOtherID)
+
+	for _, tc := range []struct {
+		name, nfType string
+		limit        int
+		records      []bson.D
+		expected     string
+	}{
+		{"all registered profiles", "", 0, []bson.D{a, b}, `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`},
+		{"type filter", "SMF", 0, []bson.D{b}, `{"_links":{"item":[{"href":"` + bURL + `"}]},"totalItemCount":1}`},
+		{"limit keeps total", "", 1, []bson.D{a, b}, `{"_links":{"item":[{"href":"` + aURL + `"}]},"totalItemCount":2}`},
+		{"deduplicates legacy records", "", 0, []bson.D{a, a, b}, `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`},
+		{"empty", "", 0, nil, `{"totalItemCount":0}`},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(profileBatch(tc.records...))
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			p.HandleGetNFInstancesRequest(c, tc.nfType, tc.limit)
+			require.Equal(mt, http.StatusOK, rec.Code)
+			require.Equal(mt, "application/3gppHal+json", rec.Header().Get("Content-Type"))
+			require.JSONEq(mt, tc.expected, rec.Body.String())
+			assertCollections(mt, "find:NfProfile")
+			cmd := mt.GetAllStartedEvents()[0].Command
+			require.EqualValues(mt, 1, cmd.Lookup("projection", "nfInstanceId").Int32())
+			require.EqualValues(mt, 1, cmd.Lookup("sort", "nfInstanceId").Int32())
+			if tc.nfType != "" {
+				require.Equal(mt, tc.nfType, cmd.Lookup("filter", "nfType").StringValue())
+			}
+		})
+	}
+	mt.Run("database failure is not empty success", func(mt *mtest.T) {
+		mongoapi.Client = mt.Client
+		mt.AddMockResponses(mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"}))
+		list, problem := p.GetNFInstancesProcedure("", 0)
+		require.Nil(mt, list)
+		require.EqualValues(mt, http.StatusInternalServerError, problem.Status)
+		require.Equal(mt, "SYSTEM_FAILURE", problem.Cause)
+		assertCollections(mt, "find:NfProfile")
+	})
+	mt.Run("invalid stored record", func(mt *mtest.T) {
+		mongoapi.Client = mt.Client
+		mt.AddMockResponses(profileBatch(bson.D{{Key: "nfType", Value: "AMF"}}))
+		list, problem := p.GetNFInstancesProcedure("", 0)
+		require.Nil(mt, list)
+		require.EqualValues(mt, http.StatusInternalServerError, problem.Status)
+		assertCollections(mt, "find:NfProfile")
+	})
+}
+
+func TestNFRegisterSingleSource(t *testing.T) {
+	mt := setupSingleSourceMock(t)
+	p := &Processor{}
+	for _, tc := range []struct {
+		name      string
+		responses []bson.D
+		status    int
+		commands  []string
+	}{
+		{"success", []bson.D{profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), noSubscriberBatch(), noSubscriberBatch()}, http.StatusCreated, []string{"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions"}},
+		{"failed insert", []bson.D{profileBatch(), mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"})}, http.StatusInternalServerError, []string{"find:NfProfile", "insert:NfProfile"}},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(tc.responses...)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
+				NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
+				NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,
+			})
+			require.Equal(mt, tc.status, rec.Code, rec.Body.String())
+			if tc.status == http.StatusCreated {
+				require.Equal(mt, nrf_context.GetNfInstanceURI(listTestID), rec.Header().Get("Location"))
+			} else {
+				require.Empty(mt, rec.Header().Get("Location"))
+			}
+			assertCollections(mt, tc.commands...)
+		})
+	}
+}
+
+func TestNFSweepSingleSource(t *testing.T) {
+	mt := setupSingleSourceMock(t)
+	mt.Run("drops suspended profile without URI write", func(mt *mtest.T) {
+		mongoapi.Client = mt.Client
+		mt.AddMockResponses(
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}, bson.E{Key: "nModified", Value: 0}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: testProfile(listTestID, "AMF", "SUSPENDED")}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: nil}),
+			profileBatch(), noSubscriberBatch(), noSubscriberBatch(),
+		)
+		p := &Processor{}
+		p.DropStaleSuspendedNfProfiles(context.Background())
+		assertCollections(mt, "update:NfProfile", "findAndModify:NfProfile", "findAndModify:NfProfile",
+			"find:NfProfile", "find:Subscriptions", "find:Subscriptions")
+	})
+}

@@ -19,7 +19,6 @@ import (
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/gin-gonic/gin"
-	"github.com/mitchellh/mapstructure"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -276,11 +275,8 @@ func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 		}
 		logger.NfmLog.Infof("NF profile dropped, SUSPENDED since %v: %v [%v]",
 			raw[nrf_context.SuspendedAtField], nfProfiles[0].NfType, nfProfiles[0].NfInstanceId)
-		// Right after the delete, not after the batch's notifications: a re-registration landing later
-		// keeps its own entry and certificate. Logged rather than propagated: no client waits on the sweep.
-		if err = removeDeregisteredState(&nfProfiles[0]); err != nil {
-			logger.NfmLog.Errorf("Drop urilist cleanup err: %+v", err)
-		}
+		// Remove the certificate before notifying subscribers, as for explicit deregistration.
+		removeDeregisteredCertificate(&nfProfiles[0])
 		dropped = append(dropped, nfProfiles[0])
 	}
 
@@ -300,23 +296,14 @@ func registeredAgain(ctx context.Context, coll *mongo.Collection, nfInstanceID s
 	return coll.FindOne(ctx, bson.M{"nfInstanceId": nfInstanceID}).Err() == nil
 }
 
-// cleanUpDeregistered removes what the NRF keeps beside a deleted profile, then notifies DEREGISTERED.
-// Removing first keeps the window in which it can hit a re-registration short. Only the urilist error is
-// returned: certificate and notification failures are logged.
-func (p *Processor) cleanUpDeregistered(profile *models.Nrf_NFMgmt_NFProfile) error {
-	err := removeDeregisteredState(profile)
+// cleanUpDeregistered removes the certificate of a deleted profile and notifies subscribers.
+// NF instance URIs are derived from NfProfile, so there is no separate URI state to remove.
+func (p *Processor) cleanUpDeregistered(profile *models.Nrf_NFMgmt_NFProfile) {
+	removeDeregisteredCertificate(profile)
 	p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED, profile)
-	return err
 }
 
-// removeDeregisteredState removes the urilist entry and, with OAuth, the certificate of a deleted profile.
-// Only the urilist error is returned: a certificate failure is logged.
-func removeDeregisteredState(profile *models.Nrf_NFMgmt_NFProfile) error {
-	putData := bson.M{
-		"_link.item": bson.M{"href": nrf_context.GetNfInstanceURI(profile.NfInstanceId)},
-		"multi":      true,
-	}
-	pullErr := mongoapi.RestfulAPIPullOne("urilist", bson.M{"nfType": profile.NfType}, putData)
+func removeDeregisteredCertificate(profile *models.Nrf_NFMgmt_NFProfile) {
 	if factory.NrfConfig.GetOAuth() {
 		nfCertPath := oauth.GetNFCertPath(
 			factory.NrfConfig.GetCertBasePath(), string(profile.NfType), profile.NfInstanceId)
@@ -324,7 +311,6 @@ func removeDeregisteredState(profile *models.Nrf_NFMgmt_NFProfile) error {
 			logger.NfmLog.Warningf("Can not delete NFCertPem file: %v: %v", nfCertPath, removeErr)
 		}
 	}
-	return pullErr
 }
 
 // recordHeartBeat stamps lastHeartBeat in fixed-width UTC RFC3339, so $lt order is time order. It also
@@ -453,6 +439,7 @@ func (p *Processor) HandleGetNFInstancesRequest(c *gin.Context, nfType string, l
 	response, problemDetails := p.GetNFInstancesProcedure(nfType, limit)
 	if response != nil {
 		logger.NfmLog.Traceln("GetNFInstances success")
+		c.Header("Content-Type", "application/3gppHal+json")
 		c.JSON(http.StatusOK, response)
 		return
 	} else if problemDetails != nil {
@@ -586,46 +573,66 @@ func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) {
 }
 
 func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_context.UriList, *models.ProblemDetails) {
-	collName := "urilist"
-	filter := bson.M{"nfType": nfType}
-	if nfType == "" {
-		// if the query parameter is not present, do not filter by nfType
-		filter = bson.M{}
+	// TS 29.510 5.2.2.8.1: return URIs of instances currently registered in the NRF.
+	// NfProfile is the authoritative collection; include suspended/non-discoverable
+	// profiles that are still registered, but never an entry without a profile.
+	filter := bson.M{}
+	if nfType != "" {
+		filter["nfType"] = nfType
 	}
-
-	ULs, err := mongoapi.RestfulAPIGetMany(collName, filter)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cursor, err := nrf_context.NfProfileCollection().Find(ctx, filter,
+		options.Find().SetProjection(bson.M{"_id": 0, "nfInstanceId": 1}).
+			SetSort(bson.D{{Key: "nfInstanceId", Value: 1}}))
 	if err != nil {
-		logger.NfmLog.Errorf("GetNFInstancesProcedure err: %+v", err)
-		problemDetail := &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-		return nil, problemDetail
+		return nil, nfListFailure(err)
 	}
-	logger.NfmLog.Infoln("ULs: ", ULs)
-	rspUriList := &nrf_context.UriList{}
-	for _, UL := range ULs {
-		originalUL := &nrf_context.UriList{}
-		if err = mapstructure.Decode(UL, originalUL); err != nil {
-			logger.NfmLog.Errorf("Decode error in GetNFInstancesProcedure: %+v", err)
-			problemDetail := &models.ProblemDetails{
-				Title:  "System failure",
-				Status: http.StatusInternalServerError,
-				Detail: err.Error(),
-				Cause:  "SYSTEM_FAILURE",
-			}
-			return nil, problemDetail
-		}
-		rspUriList.Link.Item = append(rspUriList.Link.Item, originalUL.Link.Item...)
-		if nfType != "" && rspUriList.NfType == "" {
-			rspUriList.NfType = originalUL.NfType
-		}
-	}
+	defer cursor.Close(ctx)
 
-	nrf_context.NnrfUriListLimit(rspUriList, limit)
-	return rspUriList, nil
+	response := &nrf_context.UriList{}
+	// Count all distinct matches, even when limiting the returned items. No second
+	// count query is needed; the same cursor supplies the links and total.
+	seen := make(map[string]struct{})
+	for cursor.Next(ctx) {
+		var profile struct {
+			NfInstanceID string `bson:"nfInstanceId"`
+		}
+		if err = cursor.Decode(&profile); err != nil {
+			return nil, nfListFailure(err)
+		}
+		if profile.NfInstanceID == "" {
+			return nil, nfListFailure(fmt.Errorf("stored NF profile has no nfInstanceId"))
+		}
+		if _, exists := seen[profile.NfInstanceID]; exists {
+			continue
+		}
+		seen[profile.NfInstanceID] = struct{}{}
+		response.TotalItemCount++
+		if limit > 0 && response.TotalItemCount > limit {
+			continue
+		}
+		if response.Link == nil {
+			response.Link = &nrf_context.Links{}
+		}
+		response.Link.Item = append(response.Link.Item, nrf_context.Item{
+			Href: nrf_context.GetNfInstanceURI(profile.NfInstanceID),
+		})
+	}
+	if err = cursor.Err(); err != nil {
+		return nil, nfListFailure(err)
+	}
+	return response, nil
+}
+
+func nfListFailure(err error) *models.ProblemDetails {
+	logger.NfmLog.Errorf("GetNFInstancesProcedure err: %+v", err)
+	return &models.ProblemDetails{
+		Title:  "System failure",
+		Status: http.StatusInternalServerError,
+		Detail: err.Error(),
+		Cause:  "SYSTEM_FAILURE",
+	}
 }
 
 func (p *Processor) NFDeregisterProcedure(nfInstanceID string) *models.ProblemDetails {
@@ -634,70 +641,55 @@ func (p *Processor) NFDeregisterProcedure(nfInstanceID string) *models.ProblemDe
 
 	nfProfilesRaw, err := mongoapi.RestfulAPIGetMany(collName, filter)
 	if err != nil {
-		logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
-		problemDetail := &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-		return problemDetail
+		return nfDeregisterFailure(err)
 	}
-	const dbWaitTime = time.Duration(500) * time.Millisecond
-	time.Sleep(dbWaitTime)
-
-	if err = mongoapi.RestfulAPIDeleteMany(collName, filter); err != nil {
-		logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
-		problemDetail := &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-		return problemDetail
+	if len(nfProfilesRaw) == 0 {
+		logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
+		return nfProfileNotFound(nfInstanceID)
 	}
 
-	// nfProfile data for response
+	// Decode before deletion so a malformed stored profile cannot silently skip
+	// certificate cleanup and deregistration notifications.
 	var nfProfiles []models.Nrf_NFMgmt_NFProfile
 	if err = timedecode.Decode(nfProfilesRaw, &nfProfiles); err != nil {
-		logger.NfmLog.Warnln("Time decode error: ", err)
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "NOTIFICATION_ERROR",
-			Detail: err.Error(),
-		}
-		return problemDetails
+		return nfDeregisterFailure(err)
 	}
-
 	if len(nfProfiles) == 0 {
-		logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "RESOURCE_URI_STRUCTURE_NOT_FOUND",
-			Detail: fmt.Sprintf("NFProfile[%s] not found", nfInstanceID),
-		}
-		return problemDetails
+		return nfDeregisterFailure(fmt.Errorf("stored NF profile could not be decoded"))
 	}
 
-	// The profile is already deleted: a dead subscriber must not skip the cleanup or fail the request.
-	if err = p.cleanUpDeregistered(&nfProfiles[0]); err != nil {
-		logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
-		problemDetail := &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-		return problemDetail
+	// Deleting NfProfile is the only database mutation required for deregistration.
+	// Keep DeleteMany's handling of legacy duplicate records and check the actual
+	// deletion result so a concurrent DELETE that loses the race returns 404.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := nrf_context.NfProfileCollection().DeleteMany(ctx, filter)
+	if err != nil {
+		return nfDeregisterFailure(err)
 	}
+	if result.DeletedCount == 0 {
+		return nfProfileNotFound(nfInstanceID)
+	}
+
+	p.cleanUpDeregistered(&nfProfiles[0])
 	logger.NfmLog.Infof("NfDeregister Success: %v [%v]", nfProfiles[0].NfType, nfInstanceID)
 	return nil
 }
 
+func nfDeregisterFailure(err error) *models.ProblemDetails {
+	logger.NfmLog.Errorf("NFDeregisterProcedure err: %+v", err)
+	return &models.ProblemDetails{
+		Title:  "System failure",
+		Status: http.StatusInternalServerError,
+		Detail: err.Error(),
+		Cause:  "SYSTEM_FAILURE",
+	}
+}
+
 func nfProfileNotFound(nfInstanceID string) *models.ProblemDetails {
 	return &models.ProblemDetails{
+		Title:  "NF Instance not found",
 		Status: http.StatusNotFound,
-		Cause:  "RESOURCE_URI_STRUCTURE_NOT_FOUND",
 		Detail: fmt.Sprintf("NFProfile[%s] not found", nfInstanceID),
 	}
 }
@@ -1064,7 +1056,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	}
 
 	// make location header
-	locationHeaderValue := nrf_context.SetLocationHeader(nfProfile)
+	locationHeaderValue := nrf_context.GetNfInstanceURI(nf.NfInstanceId)
 	// Marshal nf to bson
 	tmp, err := json.Marshal(nf)
 	if err != nil {
