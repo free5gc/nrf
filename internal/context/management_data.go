@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -17,7 +18,10 @@ import (
 	"github.com/free5gc/util/mongoapi"
 )
 
-const NRF_NFINST_RES_URI_PREFIX = factory.NrfNfmResUriPrefix + "/nf-instances/"
+const (
+	nfInstanceListPath        = factory.NrfNfmResUriPrefix + "/nf-instances"
+	NRF_NFINST_RES_URI_PREFIX = nfInstanceListPath + "/"
+)
 
 func NnrfNFManagementDataModel(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.Nrf_NFMgmt_NFProfile) error {
 	if nfprofile.NfInstanceId != "" {
@@ -406,6 +410,22 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 	customInfo["oauth2"] = factory.NrfConfig.GetOAuth()
 	nf.CustomInfo = customInfo
 	return nil
+}
+
+// GetNfInstanceListURI identifies the returned list representation, including its query parameters.
+func GetNfInstanceListURI(nfType string, limit int) string {
+	uri := factory.NrfConfig.GetSbiUri() + nfInstanceListPath
+	query := url.Values{}
+	if nfType != "" {
+		query.Set("nf-type", nfType)
+	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	if encoded := query.Encode(); encoded != "" {
+		uri += "?" + encoded
+	}
+	return uri
 }
 
 func GetNfInstanceURI(nfInstID string) string {

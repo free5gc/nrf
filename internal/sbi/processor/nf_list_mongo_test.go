@@ -60,7 +60,7 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	p := &Processor{}
-	checkList := func(nfType string, limit, total int, ids ...string) {
+	checkList := func(nfType string, limit, total int, selfQuery string, ids ...string) {
 		t.Helper()
 		got, pd := p.GetNFInstancesProcedure(nfType, limit)
 		require.Nil(t, pd)
@@ -69,6 +69,8 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 			require.Nil(t, got.Link)
 			return
 		}
+		require.NotNil(t, got.Link)
+		require.Equal(t, listTestURI+selfQuery, got.Link.Self.Href)
 		require.Len(t, got.Link.Item, len(ids))
 		for i, id := range ids {
 			require.Equal(t, nrf_context.GetNfInstanceURI(id), got.Link.Item[i].Href)
@@ -76,7 +78,7 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	}
 
 	// Existing orphan URI entries must never become visible, even before any repair.
-	checkList("", 0, 0)
+	checkList("", 0, 0, "")
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
@@ -94,16 +96,18 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 		nrf_context.SuspendedAtField: old, nrf_context.LastHeartBeatField: old,
 	})
 	require.NoError(t, err)
-	checkList("", 0, 2, listTestID, listTestOtherID)
-	checkList("", 1, 2, listTestID)
-	checkList("SMF", 0, 1, listTestOtherID)
-	checkList("AMF", 0, 1, listTestID)
+	checkList("", 0, 2, "", listTestID, listTestOtherID)
+	checkList("", 1, 2, "?limit=1", listTestID)
+	checkList("SMF", 0, 1, "?nf-type=SMF", listTestOtherID)
+	checkList("AMF", 0, 1, "?nf-type=AMF", listTestID)
+	checkList("AMF", 1, 1, "?limit=1&nf-type=AMF", listTestID)
+	checkList("UPF", 1, 0, "")
 
 	require.Nil(t, p.NFDeregisterProcedure(listTestID))
-	checkList("", 0, 1, listTestOtherID)
+	checkList("", 0, 1, "", listTestOtherID)
 	require.EqualValues(t, http.StatusNotFound, p.NFDeregisterProcedure(listTestID).Status)
 	p.DropStaleSuspendedNfProfiles(ctx)
-	checkList("", 0, 0)
+	checkList("", 0, 0, "")
 
 	// Neither registration, deregistration nor the sweep edits the legacy document.
 	var oldList bson.M

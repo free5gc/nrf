@@ -617,7 +617,10 @@ func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_cont
 			continue
 		}
 		if response.Link == nil {
-			response.Link = &nrf_context.Links{}
+			// TS 29.501 4.9.4: include a self link to the returned list representation.
+			response.Link = &nrf_context.Links{
+				Self: nrf_context.Item{Href: nrf_context.GetNfInstanceListURI(nfType, limit)},
+			}
 		}
 		response.Link.Item = append(response.Link.Item, nrf_context.Item{
 			Href: nrf_context.GetNfInstanceURI(profile.NfInstanceID),

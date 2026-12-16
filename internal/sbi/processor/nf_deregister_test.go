@@ -19,6 +19,7 @@ import (
 
 const (
 	listTestDB      = "nrf_single_source_test"
+	listTestURI     = "http://127.0.0.1:8000/nnrf-nfm/v1/nf-instances"
 	listTestID      = "1c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
 	listTestOtherID = "2c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
 )
@@ -143,15 +144,31 @@ func TestNFListSingleSource(t *testing.T) {
 	}{
 		{
 			name: "all registered profiles", records: []bson.D{a, b},
-			expected: `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
+			expected: `{"_links":{"self":{"href":"` + listTestURI + `"},` +
+				`"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
 		},
-		{"type filter", "SMF", 0, []bson.D{b}, `{"_links":{"item":[{"href":"` + bURL + `"}]},"totalItemCount":1}`},
-		{"limit keeps total", "", 1, []bson.D{a, b}, `{"_links":{"item":[{"href":"` + aURL + `"}]},"totalItemCount":2}`},
+		{
+			name: "type filter", nfType: "SMF", records: []bson.D{b},
+			expected: `{"_links":{"self":{"href":"` + listTestURI + `?nf-type=SMF"},` +
+				`"item":[{"href":"` + bURL + `"}]},"totalItemCount":1}`,
+		},
+		{
+			name: "limit keeps total", limit: 1, records: []bson.D{a, b},
+			expected: `{"_links":{"self":{"href":"` + listTestURI + `?limit=1"},` +
+				`"item":[{"href":"` + aURL + `"}]},"totalItemCount":2}`,
+		},
+		{
+			name: "combined type and limit", nfType: "AMF", limit: 1, records: []bson.D{a},
+			expected: `{"_links":{"self":{"href":"` + listTestURI + `?limit=1&nf-type=AMF"},` +
+				`"item":[{"href":"` + aURL + `"}]},"totalItemCount":1}`,
+		},
 		{
 			name: "deduplicates legacy records", records: []bson.D{a, a, b},
-			expected: `{"_links":{"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
+			expected: `{"_links":{"self":{"href":"` + listTestURI + `"},` +
+				`"item":[{"href":"` + aURL + `"},{"href":"` + bURL + `"}]},"totalItemCount":2}`,
 		},
-		{"empty", "", 0, nil, `{"totalItemCount":0}`},
+		{name: "empty", expected: `{"totalItemCount":0}`},
+		{name: "empty filtered", nfType: "UPF", limit: 1, expected: `{"totalItemCount":0}`},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			mongoapi.Client = mt.Client
