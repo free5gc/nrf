@@ -184,6 +184,31 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 	c.JSON(http.StatusOK, searchResult)
 }
 
+// BSF registration stores unpadded decimal strings. Compare digit counts first,
+// using lexicographic order only for equal widths. This also works for profiles
+// registered before an upgrade, without rewriting stored ranges.
+func bsfIPv6RangeFilter(ip string) bson.M {
+	const field = "bsfInfo.ipv6PrefixRanges"
+	const maxDigits = 39 // decimal width of 2^128 - 1
+	width := len(ip)
+	sameWidth := fmt.Sprintf("^[0-9]{%d}$", width)
+	start := []bson.M{{"start": bson.M{"$regex": sameWidth, "$lte": ip}}}
+	end := []bson.M{{"end": bson.M{"$regex": sameWidth, "$gte": ip}}}
+	if width > 1 {
+		start = append(start, bson.M{"start": bson.M{"$regex": fmt.Sprintf("^[0-9]{1,%d}$", width-1)}})
+	}
+	if width < maxDigits {
+		end = append(end, bson.M{"end": bson.M{"$regex": fmt.Sprintf("^[0-9]{%d,%d}$", width+1, maxDigits)}})
+	}
+	// Both bounds must match the same range. An omitted list serves any prefix
+	// (TS 29.510, Tables 6.1.6.2.21-1 and 6.1.6.2.23-1).
+	bounds := bson.M{"$and": []bson.M{{"$or": start}, {"$or": end}}}
+	return bson.M{"$or": []bson.M{
+		{field: bson.M{"$elemMatch": bounds}},
+		{field: bson.M{"$exists": false}},
+	}}
+}
+
 func buildFilter(queryParameters url.Values) (bson.M, error) {
 	// build the filter
 	filter := bson.M{
@@ -748,32 +773,9 @@ func buildFilter(queryParameters url.Values) (bson.M, error) {
 	}
 
 	// [Query-21] ue-ipv6-prefix
-	if queryParameters["ue-ipv6-prefix"] != nil {
-		if targetNfType == "BSF" {
-			ueIpv6Prefix := queryParameters["ue-ipv6-prefix"][0]
-			ueIpv6PrefixNumber := nrf_context.Ipv6ToInt(ueIpv6Prefix)
-			filter["$and"] = append(filter["$and"].([]bson.M), bson.M{
-				"$or": []bson.M{
-					{
-						"bsfInfo.ipv6PrefixRanges": bson.M{
-							"$elemMatch": bson.M{
-								"start": bson.M{
-									"$lte": ueIpv6PrefixNumber.String(),
-								},
-								"end": bson.M{
-									"$gte": ueIpv6PrefixNumber.String(),
-								},
-							},
-						},
-					},
-					{
-						"bsfInfo.ipv6PrefixRanges": bson.M{
-							"$exists": false,
-						},
-					},
-				},
-			})
-		}
+	if targetNfType == "BSF" && queryParameters["ue-ipv6-prefix"] != nil {
+		ip := nrf_context.Ipv6ToInt(queryParameters.Get("ue-ipv6-prefix"))
+		filter["$and"] = append(filter["$and"].([]bson.M), bsfIPv6RangeFilter(ip.String()))
 	}
 
 	// [Query-22] pgw-ind
