@@ -137,3 +137,34 @@ func TestHeartbeatEnforce(t *testing.T) {
 		})
 	}
 }
+
+// Legacy is the default; explicit mTLS mode is valid only with HTTPS.
+func TestRegistrationAuthModeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		mode, scheme string
+		valid        bool
+	}{
+		{"", "http", true},
+		{"legacy", "http", true},
+		{"legacy", "https", true},
+		{"mtls", "https", true},
+		{"mtls", "http", false},
+		{"other", "https", false},
+	} {
+		sbi := &Sbi{Scheme: tc.scheme, BindingIPv4: "127.0.0.1", RegistrationAuthMode: tc.mode}
+		_, err := sbi.validate()
+		if tc.valid {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+		cfg := &Config{Configuration: &Configuration{Sbi: sbi}}
+		want := tc.mode
+		if want == "" {
+			want = "legacy"
+		}
+		if tc.valid {
+			assert.Equal(t, want, cfg.GetRegistrationAuthMode())
+		}
+	}
+}

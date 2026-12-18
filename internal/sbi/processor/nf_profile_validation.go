@@ -118,7 +118,7 @@ func validateNfInstanceID(nfInstanceID string) error {
 	if err != nil {
 		return fmt.Errorf("nfInstanceId must be a UUID v4")
 	}
-	if parsed.Version() != 4 {
+	if parsed.Version() != 4 || parsed.Variant() != uuid.RFC4122 {
 		return fmt.Errorf("nfInstanceId must be a UUID v4")
 	}
 	return nil
