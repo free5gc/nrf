@@ -153,6 +153,12 @@ func TestNFRegisterRejectsUnauthorizedBeforeDatabase(t *testing.T) {
 					recorder.Body.String(),
 				)
 			}
+			if tt.want == http.StatusUnauthorized {
+				require.Equal(mt, `TLS-Client-Cert realm="nnrf-nfm"`, recorder.Header().Get("WWW-Authenticate"))
+				require.Equal(mt, "no-store", recorder.Header().Get("Cache-Control"))
+			} else {
+				require.Empty(mt, recorder.Header().Get("WWW-Authenticate"))
+			}
 
 			// Unauthorized requests must not reach
 			// MongoDB, including the urilist collection.

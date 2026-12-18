@@ -223,6 +223,8 @@ func TestNFRegisterRouterRealMTLS(t *testing.T) {
 			name: "duplicate extension OID", id: registrationOwnerID, nfType: "AMF",
 			modify: func(c *x509.Certificate) { c.ExtraExtensions = append(c.ExtraExtensions, c.ExtraExtensions[0]) },
 		},
+		{name: "verified certificate without UUID URI SAN", id: registrationOwnerID, nfType: "AMF",
+			status: http.StatusUnauthorized, modify: func(c *x509.Certificate) { c.URIs = nil }},
 		{name: "invalid certificate UUID", id: "not-a-uuid", nfType: "AMF", status: http.StatusUnauthorized},
 		{name: "other owner", id: "f7790e3e-b251-4dc5-9fa4-6efee9248a80", nfType: "AMF", status: http.StatusForbidden},
 		{name: "other type", id: registrationOwnerID, nfType: "SMF", status: http.StatusForbidden},
@@ -293,6 +295,12 @@ func TestNFRegisterRouterRealMTLS(t *testing.T) {
 				require.NoError(mt, err)
 				require.Equal(mt, tc.status, resp.StatusCode)
 				require.Equal(mt, 2, resp.ProtoMajor)
+				if tc.status == http.StatusUnauthorized {
+					require.Equal(mt, `TLS-Client-Cert realm="nnrf-nfm"`, resp.Header.Get("WWW-Authenticate"))
+					require.Equal(mt, "no-store", resp.Header.Get("Cache-Control"))
+				} else {
+					require.Empty(mt, resp.Header.Get("WWW-Authenticate"))
+				}
 				require.NoError(mt, resp.Body.Close())
 			}
 			require.Empty(mt, mt.GetAllStartedEvents())

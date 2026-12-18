@@ -1063,6 +1063,13 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		status := registrationAuthorizationStatus(c.Request.TLS, nf.NfInstanceId, string(nf.NfType))
 		if status != http.StatusOK {
 			logger.NfmLog.Warnf("Reject unauthorized NF registration: status=%d", status)
+			if status == http.StatusUnauthorized {
+				// TS 29.500 requires WWW-Authenticate on 401. NRF registration uses
+				// mTLS identity, not Bearer tokens; advertise a private client-cert
+				// challenge rather than suggesting unsupported OAuth authentication.
+				c.Header("WWW-Authenticate", `TLS-Client-Cert realm="nnrf-nfm"`)
+				c.Header("Cache-Control", "no-store")
+			}
 			util.GinProblemJson(c, &models.ProblemDetails{
 				Title: http.StatusText(status), Status: int32(status),
 				Detail: "NF registration identity verification failed",
