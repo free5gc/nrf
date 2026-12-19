@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/mitchellh/mapstructure"
@@ -468,18 +469,31 @@ type NotificationTarget struct {
 	TargetNfInstanceID string
 }
 
-func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
+func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget, seen map[string]struct{}) {
 	filterNfTypeResultsRaw, err := mongoapi.RestfulAPIGetMany("Subscriptions", filter)
 	if err != nil {
 		logger.NfmLog.Errorf("setUriListByFilter err: %+v", err)
+		return
 	}
 
 	var filterNfTypeResults []models.Nrf_NFMgmt_SubscriptionData
 	if err = openapi.Convert(filterNfTypeResultsRaw, &filterNfTypeResults); err != nil {
 		logger.NfmLog.Errorf("setUriListByFilter err: %+v", err)
+		return
 	}
 
 	for _, subscr := range filterNfTypeResults {
+		// Subscription IDs identify subscriptions, not callback endpoints.
+		// Different subscriptions may legitimately share the same callback URI.
+		if subscr.SubscriptionId == "" {
+			logger.NfmLog.Warn("Ignoring stored subscription without subscriptionId")
+			continue
+		}
+		if _, exists := seen[subscr.SubscriptionId]; exists {
+			continue
+		}
+		seen[subscr.SubscriptionId] = struct{}{}
+
 		*uriList = append(*uriList, NotificationTarget{
 			Uri:                subscr.NfStatusNotificationUri,
 			TargetNf:           subscr.ReqNfType,
@@ -526,9 +540,13 @@ func nnrfUriList(originalUL *UriList, ul *UriList, location []string) {
 func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
 	var filters []bson.M
 
-	// nfTypeCond
+	// TS 29.510 clause 6.1.6.2.35: NfTypeCond, NfGroupCond and
+	// NfGroupListCond are mutually exclusive subscription conditions.
+	// A group subscription also contains nfType, but is not a type-only subscription.
 	nfTypeCond := bson.M{
-		"subscrCond.nfType": nfProfile.NfType,
+		"subscrCond.nfType":        nfProfile.NfType,
+		"subscrCond.nfGroupId":     bson.M{"$exists": false},
+		"subscrCond.nfGroupIdList": bson.M{"$exists": false},
 	}
 	filters = append(filters, nfTypeCond)
 
@@ -639,34 +657,81 @@ func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
 		filters = append(filters, networkSliceFilter)
 	}
 
-	// NfGroupCond
-	if nfProfile.UdrInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.UdrInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
-	} else if nfProfile.UdmInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.UdmInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
-	} else if nfProfile.AusfInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.AusfInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
+	// NfGroupCond and NfGroupListCond both require the NF type and a matching
+	// group identity (TS 29.510 clauses 6.1.6.2.42 and 6.1.6.2.101).
+	if groupIDs := notificationGroupIDs(nfProfile); len(groupIDs) > 0 {
+		filters = append(filters, bson.M{
+			"subscrCond.nfType": nfProfile.NfType,
+			"$or": bson.A{
+				bson.M{"subscrCond.nfGroupId": bson.M{"$in": groupIDs}},
+				bson.M{"subscrCond.nfGroupIdList": bson.M{"$in": groupIDs}},
+			},
+		})
 	}
 
 	return filters
 }
 
+// notificationGroupIDs extracts the group identities for the advertised NF type.
+// The profile may contain a single info object, a map of info objects, or both.
+func notificationGroupIDs(nfProfile *models.Nrf_NFMgmt_NFProfile) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+
+	switch nfProfile.NfType {
+	case models.Nrf_NFMgmt_NFType_UDR:
+		if nfProfile.UdrInfo != nil {
+			add(nfProfile.UdrInfo.GroupId)
+		}
+		for _, info := range nfProfile.UdrInfoList {
+			add(info.GroupId)
+		}
+	case models.Nrf_NFMgmt_NFType_UDM:
+		if nfProfile.UdmInfo != nil {
+			add(nfProfile.UdmInfo.GroupId)
+		}
+		for _, info := range nfProfile.UdmInfoList {
+			add(info.GroupId)
+		}
+	case models.Nrf_NFMgmt_NFType_AUSF:
+		if nfProfile.AusfInfo != nil {
+			add(nfProfile.AusfInfo.GroupId)
+		}
+		for _, info := range nfProfile.AusfInfoList {
+			add(info.GroupId)
+		}
+	case models.Nrf_NFMgmt_NFType_PCF:
+		if nfProfile.PcfInfo != nil {
+			add(nfProfile.PcfInfo.GroupId)
+		}
+		for _, info := range nfProfile.PcfInfoList {
+			add(info.GroupId)
+		}
+	case models.Nrf_NFMgmt_NFType_CHF:
+		if nfProfile.ChfInfo != nil {
+			add(nfProfile.ChfInfo.GroupId)
+		}
+		for _, info := range nfProfile.ChfInfoList {
+			add(info.GroupId)
+		}
+	case models.Nrf_NFMgmt_NFType_HSS:
+		for _, info := range nfProfile.HssInfoList {
+			add(info.GroupId)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 func GetNotificationUri(nfProfile *models.Nrf_NFMgmt_NFProfile) []NotificationTarget {
 	var uriList []NotificationTarget
+	seen := make(map[string]struct{})
 	for _, filter := range getNotificationFilters(nfProfile) {
-		setUriListByFilter(filter, &uriList)
+		setUriListByFilter(filter, &uriList, seen)
 	}
 	return uriList
 }
