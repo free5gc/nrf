@@ -18,64 +18,56 @@ import (
 // TS 29.510 clause 6.1.6.2.35 defines mutually exclusive subscription
 // conditions; group subscriptions must never match the type-only query.
 func TestNotificationGroupFilters(t *testing.T) {
-	profiles := []models.Nrf_NFMgmt_NFProfile{
-		{
-			NfType:      models.Nrf_NFMgmt_NFType_UDR,
-			UdrInfo:     &models.Nrf_NFMgmt_UdrInfo{GroupId: "group-A"},
-			UdrInfoList: map[string]models.Nrf_NFMgmt_UdrInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
-		{
-			NfType:      models.Nrf_NFMgmt_NFType_UDM,
-			UdmInfo:     &models.Nrf_NFMgmt_UdmInfo{GroupId: "group-A"},
-			UdmInfoList: map[string]models.Nrf_NFMgmt_UdmInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
-		{
-			NfType:       models.Nrf_NFMgmt_NFType_AUSF,
-			AusfInfo:     &models.Nrf_NFMgmt_AusfInfo{GroupId: "group-A"},
-			AusfInfoList: map[string]models.Nrf_NFMgmt_AusfInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
-		{
-			NfType:      models.Nrf_NFMgmt_NFType_PCF,
-			PcfInfo:     &models.Nrf_NFMgmt_PcfInfo{GroupId: "group-A"},
-			PcfInfoList: map[string]models.Nrf_NFMgmt_PcfInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
-		{
-			NfType:      models.Nrf_NFMgmt_NFType_CHF,
-			ChfInfo:     &models.Nrf_NFMgmt_ChfInfo{GroupId: "group-A"},
-			ChfInfoList: map[string]models.Nrf_NFMgmt_ChfInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
-		{
-			NfType:      models.Nrf_NFMgmt_NFType_HSS,
-			HssInfoList: map[string]models.Nrf_NFMgmt_HssInfo{
-				"one":   {GroupId: "group-B"},
-				"two":   {GroupId: "group-A"},
-				"empty": {},
-			},
-		},
+	udr := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_UDR}
+	udr.UdrInfo = &models.Nrf_NFMgmt_UdrInfo{GroupId: "group-A"}
+	udr.UdrInfoList = map[string]models.Nrf_NFMgmt_UdrInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
 	}
 
-	for i := range profiles {
-		profile := &profiles[i]
+	udm := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_UDM}
+	udm.UdmInfo = &models.Nrf_NFMgmt_UdmInfo{GroupId: "group-A"}
+	udm.UdmInfoList = map[string]models.Nrf_NFMgmt_UdmInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
+	}
+
+	ausf := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_AUSF}
+	ausf.AusfInfo = &models.Nrf_NFMgmt_AusfInfo{GroupId: "group-A"}
+	ausf.AusfInfoList = map[string]models.Nrf_NFMgmt_AusfInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
+	}
+
+	pcf := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_PCF}
+	pcf.PcfInfo = &models.Nrf_NFMgmt_PcfInfo{GroupId: "group-A"}
+	pcf.PcfInfoList = map[string]models.Nrf_NFMgmt_PcfInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
+	}
+
+	chf := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_CHF}
+	chf.ChfInfo = &models.Nrf_NFMgmt_ChfInfo{GroupId: "group-A"}
+	chf.ChfInfoList = map[string]models.Nrf_NFMgmt_ChfInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
+	}
+
+	hss := models.Nrf_NFMgmt_NFProfile{NfType: models.Nrf_NFMgmt_NFType_HSS}
+	hss.HssInfoList = map[string]models.Nrf_NFMgmt_HssInfo{
+		"one":   {GroupId: "group-B"},
+		"two":   {GroupId: "group-A"},
+		"empty": {},
+	}
+
+	profiles := []*models.Nrf_NFMgmt_NFProfile{&udr, &udm, &ausf, &pcf, &chf, &hss}
+
+	for _, profile := range profiles {
 		t.Run(string(profile.NfType), func(t *testing.T) {
 			filters := getNotificationFilters(profile)
 			require.Len(t, filters, 3)
