@@ -66,7 +66,6 @@ func TestNotificationGroupFilters(t *testing.T) {
 		},
 		{
 			NfType:      models.Nrf_NFMgmt_NFType_HSS,
-			HssInfo:     &models.Nrf_NFMgmt_HssInfo{GroupId: "group-A"},
 			HssInfoList: map[string]models.Nrf_NFMgmt_HssInfo{
 				"one":   {GroupId: "group-B"},
 				"two":   {GroupId: "group-A"},

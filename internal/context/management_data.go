@@ -719,9 +719,6 @@ func notificationGroupIDs(nfProfile *models.Nrf_NFMgmt_NFProfile) []string {
 			add(info.GroupId)
 		}
 	case models.Nrf_NFMgmt_NFType_HSS:
-		if nfProfile.HssInfo != nil {
-			add(nfProfile.HssInfo.GroupId)
-		}
 		for _, info := range nfProfile.HssInfoList {
 			add(info.GroupId)
 		}
