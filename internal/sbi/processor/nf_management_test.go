@@ -1,18 +1,145 @@
 package processor
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/util/mongoapi"
 )
+
+func TestSubscriptionDatabaseResults(t *testing.T) {
+	savedClient := mongoapi.Client
+	t.Cleanup(func() { mongoapi.Client = savedClient })
+	// Initialize the database name, then use the driver's mock for every operation.
+	mongoapi.Client = nil
+	require.NoError(t, mongoapi.SetMongoDB("nrf_subscription_test", "mongodb://127.0.0.1:1"))
+	require.NoError(t, mongoapi.Client.Disconnect(context.Background()))
+
+	original := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch,
+		bson.D{
+			{Key: "subscriptionId", Value: "sub-1"},
+			{Key: "nfStatusNotificationUri", Value: "http://old.example/callback"},
+		})
+	updated := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch,
+		bson.D{
+			{Key: "subscriptionId", Value: "sub-1"},
+			{Key: "nfStatusNotificationUri", Value: "http://new.example/callback"},
+		})
+	writeFailure := mtest.CreateWriteErrorsResponse(mtest.WriteError{
+		Index: 0, Code: 121, Message: "injected database write failure",
+	})
+	readFailure := mtest.CreateCommandErrorResponse(mtest.CommandError{
+		Code: 1, Message: "injected database read failure",
+	})
+	success := mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}, bson.E{Key: "nModified", Value: 1})
+
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	for _, tc := range []struct {
+		name         string
+		method       string
+		responses    []bson.D
+		wantStatus   int
+		wantCommands []string
+	}{
+		{
+			name: "PATCH initial read failure", method: http.MethodPatch,
+			responses:  []bson.D{readFailure},
+			wantStatus: http.StatusInternalServerError, wantCommands: []string{"find"},
+		},
+		{
+			name: "PATCH write failure", method: http.MethodPatch,
+			responses:  []bson.D{original, writeFailure},
+			wantStatus: http.StatusInternalServerError, wantCommands: []string{"find", "update"},
+		},
+		{
+			name: "PATCH readback failure", method: http.MethodPatch,
+			responses:  []bson.D{original, success, readFailure},
+			wantStatus: http.StatusInternalServerError, wantCommands: []string{"find", "update", "find"},
+		},
+		{
+			name: "PATCH success", method: http.MethodPatch,
+			responses:  []bson.D{original, success, updated},
+			wantStatus: http.StatusOK, wantCommands: []string{"find", "update", "find"},
+		},
+		{
+			name: "PATCH success without representation", method: http.MethodPatch,
+			responses: []bson.D{
+				original, success,
+				mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch),
+			},
+			wantStatus: http.StatusNoContent, wantCommands: []string{"find", "update", "find"},
+		},
+		{
+			name: "DELETE write failure", method: http.MethodDelete,
+			responses:  []bson.D{writeFailure},
+			wantStatus: http.StatusInternalServerError, wantCommands: []string{"delete"},
+		},
+		{
+			name: "DELETE success", method: http.MethodDelete,
+			responses:  []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1})},
+			wantStatus: http.StatusNoContent, wantCommands: []string{"delete"},
+		},
+		{
+			name: "DELETE no match", method: http.MethodDelete,
+			responses:  []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})},
+			wantStatus: http.StatusNoContent, wantCommands: []string{"delete"},
+		},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(tc.responses...)
+			router := gin.New()
+			router.Handle(tc.method, "/subscriptions/:subscriptionID", func(c *gin.Context) {
+				p := &Processor{}
+				if tc.method == http.MethodPatch {
+					p.HandleUpdateSubscriptionRequest(c, c.Param("subscriptionID"),
+						[]byte(`[{"op":"replace","path":"/nfStatusNotificationUri","value":"http://new.example/callback"}]`))
+				} else {
+					p.HandleRemoveSubscriptionRequest(c, c.Param("subscriptionID"))
+				}
+			})
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(context.Background(), tc.method, "/subscriptions/sub-1", nil)
+			router.ServeHTTP(recorder, request)
+
+			var commands []string
+			for _, event := range mt.GetAllStartedEvents() {
+				commands = append(commands, event.CommandName)
+			}
+			require.Equal(mt, tc.wantCommands, commands)
+			require.Equal(mt, tc.wantStatus, recorder.Code, recorder.Body.String())
+			switch tc.wantStatus {
+			case http.StatusInternalServerError:
+				assert.Equal(mt, "application/problem+json", recorder.Header().Get("Content-Type"))
+				var problemDetails models.ProblemDetails
+				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &problemDetails))
+				assert.EqualValues(mt, http.StatusInternalServerError, problemDetails.Status)
+				assert.Equal(mt, "SYSTEM_FAILURE", problemDetails.Cause)
+			case http.StatusOK:
+				var subscription models.Nrf_NFMgmt_SubscriptionData
+				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &subscription))
+				assert.Equal(mt, "sub-1", subscription.SubscriptionId)
+				assert.Equal(mt, "http://new.example/callback", subscription.NfStatusNotificationUri)
+			default:
+				assert.Empty(mt, recorder.Body.String())
+			}
+		})
+	}
+}
 
 func TestValidateNfProfilePatch(t *testing.T) {
 	tests := []struct {
