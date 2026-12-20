@@ -216,17 +216,99 @@ func (p *Processor) notifySubscribers(
 	event models.Nrf_NFMgmt_NotificationEventType,
 	nfProfile *models.Nrf_NFMgmt_NFProfile,
 ) {
+	p.sendNotifications(event, nfProfile, nrf_context.GetNotificationUri(nfProfile), nil)
+}
+
+func (p *Processor) notifyProfileChange(before, after *models.Nrf_NFMgmt_NFProfile) {
+	targets := nrf_context.GetProfileChangeNotificationTargets(before, after)
+	var removedChanges []models.ChangeItem
+	for _, target := range targets {
+		if target.ConditionEvent == models.Nrf_NFMgmt_ConditionEventType_REMOVED {
+			removedChanges = notificationProfileChanges(before, after)
+			break
+		}
+	}
+	p.sendNotifications(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, after, targets, removedChanges)
+}
+
+func (p *Processor) sendNotifications(
+	event models.Nrf_NFMgmt_NotificationEventType,
+	nfProfile *models.Nrf_NFMgmt_NFProfile,
+	targets []nrf_context.NotificationTarget,
+	removedChanges []models.ChangeItem,
+) {
 	payload := nfProfile
 	if event == models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED {
 		payload = nil
 	}
 	nfInstanceUri := nrf_context.GetNfInstanceURI(nfProfile.NfInstanceId)
-	for _, target := range nrf_context.GetNotificationUri(nfProfile) {
-		if pd := p.Consumer().SendNFStatusNotify(
-			event, nfInstanceUri, target.Uri, payload); pd != nil {
+	for _, target := range targets {
+		// R17 requires the full profile for NF_ADDED and prefers less information for NF_REMOVED.
+		data := models.Nrf_NFMgmt_NotificationData{
+			Event:               event,
+			NfInstanceUri:       nfInstanceUri,
+			NfProfile:           payload,
+			ConditionEvent:      target.ConditionEvent,
+			SubscriptionContext: &target.SubscriptionContext,
+		}
+		if target.ConditionEvent == models.Nrf_NFMgmt_ConditionEventType_REMOVED && len(removedChanges) > 0 {
+			data.NfProfile = nil
+			data.ProfileChanges = removedChanges
+		}
+		if pd := p.Consumer().SendNFStatusNotify(target.Uri, data); pd != nil {
 			logger.NfmLog.Errorf("Notify %s failed: %+v", target.Uri, pd)
 		}
 	}
+}
+
+// notificationProfileChanges constructs compact ChangeItems for NF_REMOVED. Replacing
+// whole top-level values also satisfies the R17 requirement to replace arrays as a whole.
+// Return nil when a full profile is smaller or a diff cannot be constructed.
+func notificationProfileChanges(before, after *models.Nrf_NFMgmt_NFProfile) []models.ChangeItem {
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		return nil
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		return nil
+	}
+	var old, updated map[string]json.RawMessage
+	if json.Unmarshal(beforeJSON, &old) != nil || json.Unmarshal(afterJSON, &updated) != nil {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(old)+len(updated))
+	for key := range old {
+		keys[key] = struct{}{}
+	}
+	for key := range updated {
+		keys[key] = struct{}{}
+	}
+	var changes []models.ChangeItem
+	escape := strings.NewReplacer("~", "~0", "/", "~1")
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		previous, existed := old[key]
+		current, present := updated[key]
+		if bytes.Equal(previous, current) {
+			continue
+		}
+		item := models.ChangeItem{Path: "/" + escape.Replace(key)}
+		switch {
+		case !present:
+			item.Op = models.ChangeType_REMOVE
+		case !existed:
+			item.Op = models.ChangeType_ADD
+			item.NewValue = current
+		default:
+			item.Op = models.ChangeType_REPLACE
+			item.NewValue = current
+		}
+		changes = append(changes, item)
+	}
+	if diff, err := json.Marshal(changes); err != nil || len(diff) >= len(afterJSON) {
+		return nil
+	}
+	return changes
 }
 
 // DropStaleSuspendedNfProfiles deregisters instances SUSPENDED and silent for over dropDelay, so NFs
@@ -780,13 +862,23 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		return nil, patchRejection(err)
 	}
 
+	var previousProfile models.Nrf_NFMgmt_NFProfile
+	if err := json.Unmarshal(currentJSON, &previousProfile); err != nil {
+		return nil, &models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Cause:  "SYSTEM_FAILURE",
+			Detail: err.Error(),
+		}
+	}
+
 	// The NFUpdate is the heart-beat (TS 29.510 clause 5.2.2.3.2). Stamp it before the patch stores
 	// REGISTERED, or a concurrent sweep could re-suspend the instance on its stale timestamp.
 	if err = recordHeartBeat(nfInstanceID); err != nil {
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure record heart-beat err: %+v", err)
 	}
 
-	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
+	if err := storeProfilePatch(filter, currentJSON, patchedJSON, nfStatusPatched(patchJSON)); err != nil {
 		// A profile deregistered since the first read fails the patch too; the NF must see 404.
 		if current, getErr := mongoapi.RestfulAPIGetOne(collName, filter); getErr == nil && current == nil {
 			logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
@@ -848,9 +940,51 @@ func (p *Processor) UpdateNFInstanceProcedure(
 	// Most updates are plain heart-beats: notifying on each would flood every subscriber. original can
 	// predate a sweep suspension that subscribers already heard (TS 29.510 clause 5.2.2.6.2).
 	if suspensionEnded || profileChanged(original, nf) {
-		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nfProfiles[0])
+		p.notifyProfileChange(&previousProfile, &nfProfiles[0])
 	}
 	return nf, nil
+}
+
+// storeProfilePatch applies the validated patch as one MongoDB update. Explicitly unset
+// removed top-level fields; $set alone would retain old group memberships. Never overwrite
+// NRF-owned bookkeeping or unrelated fields from the earlier read.
+func storeProfilePatch(filter bson.M, beforeJSON, afterJSON []byte, writeStatus bool) error {
+	var before, after map[string]interface{}
+	if err := json.Unmarshal(beforeJSON, &before); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(afterJSON, &after); err != nil {
+		return err
+	}
+	set, unset := bson.M{}, bson.M{}
+	for key, value := range after {
+		if _, owned := nrfOwnedField(key); owned || key == "_id" {
+			continue
+		}
+		if !sameMember(before, after, key) || (key == "nfStatus" && writeStatus) {
+			set[key] = value
+		}
+	}
+	for key := range before {
+		if _, owned := nrfOwnedField(key); owned || key == "_id" {
+			continue
+		}
+		if _, present := after[key]; !present {
+			unset[key] = ""
+		}
+	}
+	update := bson.M{}
+	if len(set) > 0 {
+		update["$set"] = set
+	}
+	if len(unset) > 0 {
+		update["$unset"] = unset
+	}
+	if len(update) == 0 {
+		return nil
+	}
+	_, err := nrf_context.NfProfileCollection().UpdateOne(context.Background(), filter, update)
+	return err
 }
 
 // profileChanged reports whether an update changed what NFs can read. Comparing JSON makes a
@@ -1092,7 +1226,6 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// set db info
-	collName := nrf_context.NfProfileCollName
 	nfInstanceId := nf.NfInstanceId
 	filter := bson.M{"nfInstanceId": nfInstanceId}
 
@@ -1101,8 +1234,10 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	stored := maps.Clone(putData)
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
-	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	// Capture the previous profile in the same write that stores the new one.
+	// Omitted membership fields must not survive a replacement registration.
+	var previousProfile models.Nrf_NFMgmt_NFProfile
+	existed, err := storeRegistrationProfile(filter, stored, &previousProfile)
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
@@ -1129,7 +1264,11 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	// The profile is stored: a dead subscriber must not fail the registration, or the NF retries forever.
 	if existed {
 		logger.NfmLog.Infoln("NFRegister NfProfile Update:", nfInstanceId)
-		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
+		if previousProfile.NfInstanceId != "" {
+			p.notifyProfileChange(&previousProfile, &nf)
+		} else {
+			p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
+		}
 
 		// Profiles outlive NRF restarts, so one can outlast its certificate, and without it every access
 		// token request of the NF fails. Its re-registration is the moment to sign a new one.
@@ -1157,6 +1296,48 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		c.JSON(http.StatusCreated, putData)
 		return
 	}
+}
+
+// storeRegistrationProfile atomically upserts the supplied profile and returns the
+// previous membership. Clear omitted fields involved in notification matching while
+// retaining NRF suspension bookkeeping and the existing handling of other fields.
+func storeRegistrationProfile(
+	filter bson.M, stored bson.M, previous *models.Nrf_NFMgmt_NFProfile,
+) (bool, error) {
+	unset := bson.M{}
+	for _, field := range []string{
+		"udrInfo", "udrInfoList", "udmInfo", "udmInfoList", "ausfInfo", "ausfInfoList",
+		"pcfInfo", "pcfInfoList", "chfInfo", "chfInfoList", "hssInfoList",
+		"nfServices", "amfInfo", "sNssais", "nsiList",
+	} {
+		if _, present := stored[field]; !present {
+			unset[field] = ""
+		}
+	}
+	update := bson.M{"$set": stored}
+	if len(unset) > 0 {
+		update["$unset"] = unset
+	}
+	var old map[string]interface{}
+	err := nrf_context.NfProfileCollection().FindOneAndUpdate(
+		context.Background(), filter, update,
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.Before).
+			SetProjection(bson.M{"_id": 0}),
+	).Decode(&old)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		// An upsert with ReturnDocument Before has no previous document.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err = timedecode.Decode(old, previous); err != nil {
+		// The profile has already been stored; keep registration successful even
+		// if a legacy document cannot be decoded. Avoid false membership events.
+		logger.NfmLog.Errorf("Decode previous registration profile: %+v", err)
+		*previous = models.Nrf_NFMgmt_NFProfile{}
+	}
+	return true, nil
 }
 
 func nfCertMissing(nfType, nfInstanceID string) bool {

@@ -98,8 +98,12 @@ func TestNotifySubscribersDeduplicatesSubscription(t *testing.T) {
 
 			require.Len(mt, mt.GetAllStartedEvents(), 3)
 			require.Len(mt, received, 2, "two subscription IDs, not two occurrences of the same ID")
+			var ids []string
 			for i := 0; i < 2; i++ {
 				data := <-received
+				require.NotNil(mt, data.SubscriptionContext)
+				ids = append(ids, data.SubscriptionContext.SubscriptionId)
+				assert.Empty(mt, data.ConditionEvent)
 				assert.Equal(mt, event, data.Event)
 				assert.Equal(mt, nrf_context.GetNfInstanceURI(profile.NfInstanceId), data.NfInstanceUri)
 				if event == models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED {
@@ -108,6 +112,7 @@ func TestNotifySubscribersDeduplicatesSubscription(t *testing.T) {
 					assert.Equal(mt, profile, data.NfProfile)
 				}
 			}
+			require.ElementsMatch(mt, []string{"sub-1", "sub-2"}, ids)
 		})
 	}
 }

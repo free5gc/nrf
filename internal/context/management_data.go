@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -475,22 +476,24 @@ func SetLocationHeader(nfprofile *models.Nrf_NFMgmt_NFProfile) string {
 }
 
 type NotificationTarget struct {
-	Uri                string
-	TargetNf           models.Nrf_NFMgmt_NFType
-	TargetNfInstanceID string
+	Uri                 string
+	TargetNf            models.Nrf_NFMgmt_NFType
+	TargetNfInstanceID  string
+	SubscriptionContext models.Nrf_NFMgmt_SubscriptionContext
+	ConditionEvent      models.Nrf_NFMgmt_ConditionEventType
 }
 
-func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget, seen map[string]struct{}) {
+func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget, seen map[string]struct{}) bool {
 	filterNfTypeResultsRaw, err := mongoapi.RestfulAPIGetMany("Subscriptions", filter)
 	if err != nil {
 		logger.NfmLog.Errorf("setUriListByFilter err: %+v", err)
-		return
+		return false
 	}
 
 	var filterNfTypeResults []models.Nrf_NFMgmt_SubscriptionData
 	if err = openapi.Convert(filterNfTypeResultsRaw, &filterNfTypeResults); err != nil {
 		logger.NfmLog.Errorf("setUriListByFilter err: %+v", err)
-		return
+		return false
 	}
 
 	for _, subscr := range filterNfTypeResults {
@@ -509,8 +512,13 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget, seen map[s
 			Uri:                subscr.NfStatusNotificationUri,
 			TargetNf:           subscr.ReqNfType,
 			TargetNfInstanceID: subscr.ReqNfInstanceId,
+			SubscriptionContext: models.Nrf_NFMgmt_SubscriptionContext{
+				SubscriptionId: subscr.SubscriptionId,
+				SubscrCond:     subscr.SubscrCond,
+			},
 		})
 	}
+	return true
 }
 
 func nnrfUriList(originalUL *UriList, ul *UriList, location []string) {
@@ -568,7 +576,7 @@ func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
 	filters = append(filters, nfInstanceIDCond)
 
 	// ServiceNameCond
-	if nfProfile.NfServices != nil {
+	if len(nfProfile.NfServices) > 0 {
 		var ServiceNameCond bson.M
 		var serviceNames bson.A
 		for _, nfService := range nfProfile.NfServices {
@@ -614,11 +622,13 @@ func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
 				"$or": guamiListBsonArray,
 			}
 		}
-		filters = append(filters, guamiListFilter)
+		if len(guamiListFilter) > 0 && len(nfProfile.AmfInfo.GuamiList) > 0 {
+			filters = append(filters, guamiListFilter)
+		}
 	}
 
 	// NetworkSliceCond
-	if nfProfile.SNssais != nil {
+	if len(nfProfile.SNssais) > 0 {
 		var networkSliceFilter bson.M
 		var snssaisBsonArray bson.A
 		for _, snssai := range nfProfile.SNssais {
@@ -739,12 +749,63 @@ func notificationGroupIDs(nfProfile *models.Nrf_NFMgmt_NFProfile) []string {
 }
 
 func GetNotificationUri(nfProfile *models.Nrf_NFMgmt_NFProfile) []NotificationTarget {
-	var uriList []NotificationTarget
+	targets, _ := getNotificationTargets(getNotificationFilters(nfProfile))
+	return targets
+}
+
+func getNotificationTargets(filters []bson.M) ([]NotificationTarget, bool) {
+	var targets []NotificationTarget
 	seen := make(map[string]struct{})
-	for _, filter := range getNotificationFilters(nfProfile) {
-		setUriListByFilter(filter, &uriList, seen)
+	complete := true
+	for _, filter := range filters {
+		if !setUriListByFilter(filter, &targets, seen) {
+			complete = false
+		}
 	}
-	return uriList
+	return targets, complete
+}
+
+// GetProfileChangeNotificationTargets compares subscription membership before and after
+// a profile update (TS 29.510 clauses 5.2.2.6.2 and 6.1.6.2.17).
+// Subscriptions that match both profiles receive one ordinary profile-change notification.
+func GetProfileChangeNotificationTargets(before, after *models.Nrf_NFMgmt_NFProfile) []NotificationTarget {
+	afterFilters := getNotificationFilters(after)
+	beforeFilters := getNotificationFilters(before)
+	current, currentOK := getNotificationTargets(afterFilters)
+	if reflect.DeepEqual(beforeFilters, afterFilters) {
+		return current
+	}
+	previous, previousOK := getNotificationTargets(beforeFilters)
+	if !currentOK || !previousOK {
+		// A failed lookup is not evidence of a membership change.
+		logger.NfmLog.Warn("Incomplete subscription lookup; skipping condition-event classification")
+		return current
+	}
+	return classifyProfileChangeTargets(previous, current)
+}
+
+func classifyProfileChangeTargets(previous, current []NotificationTarget) []NotificationTarget {
+	previousIDs := make(map[string]struct{}, len(previous))
+	for _, target := range previous {
+		previousIDs[target.SubscriptionContext.SubscriptionId] = struct{}{}
+	}
+	currentIDs := make(map[string]struct{}, len(current))
+	var targets []NotificationTarget
+	for _, target := range current {
+		id := target.SubscriptionContext.SubscriptionId
+		currentIDs[id] = struct{}{}
+		if _, existed := previousIDs[id]; !existed {
+			target.ConditionEvent = models.Nrf_NFMgmt_ConditionEventType_ADDED
+		}
+		targets = append(targets, target)
+	}
+	for _, target := range previous {
+		if _, exists := currentIDs[target.SubscriptionContext.SubscriptionId]; !exists {
+			target.ConditionEvent = models.Nrf_NFMgmt_ConditionEventType_REMOVED
+			targets = append(targets, target)
+		}
+	}
+	return targets
 }
 
 func NnrfUriListLimit(originalUL *UriList, limit int) {

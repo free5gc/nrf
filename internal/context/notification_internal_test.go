@@ -283,3 +283,28 @@ func TestGetNotificationUriMongo(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyProfileChangeTargets(t *testing.T) {
+	target := func(id string) NotificationTarget {
+		return NotificationTarget{
+			Uri: "http://amf.example/notify",
+			SubscriptionContext: models.Nrf_NFMgmt_SubscriptionContext{
+				SubscriptionId: id,
+			},
+		}
+	}
+	before := []NotificationTarget{target("removed"), target("unchanged")}
+	after := []NotificationTarget{target("added"), target("unchanged")}
+	targets := classifyProfileChangeTargets(before, after)
+	got := make(map[string]models.Nrf_NFMgmt_ConditionEventType)
+	for _, target := range targets {
+		id := target.SubscriptionContext.SubscriptionId
+		require.NotContains(t, got, id)
+		got[id] = target.ConditionEvent
+	}
+	require.Equal(t, map[string]models.Nrf_NFMgmt_ConditionEventType{
+		"removed":   models.Nrf_NFMgmt_ConditionEventType_REMOVED,
+		"added":     models.Nrf_NFMgmt_ConditionEventType_ADDED,
+		"unchanged": "",
+	}, got)
+}

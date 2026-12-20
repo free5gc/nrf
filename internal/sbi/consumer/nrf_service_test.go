@@ -63,7 +63,11 @@ func TestSendNFStatusNotifyWithoutOAuthToken(t *testing.T) {
 				service := &nnrfService{nfMngmntClients: map[string]*NFMgmt.APIClient{
 					url: NFMgmt.NewAPIClient(configuration),
 				}}
-				pd := service.SendNFStatusNotify(event, nfURI, url, profile)
+				pd := service.SendNFStatusNotify(url, models.Nrf_NFMgmt_NotificationData{
+					Event:         event,
+					NfInstanceUri: nfURI,
+					NfProfile:     profile,
+				})
 				if status == http.StatusNoContent {
 					require.Nil(t, pd)
 				} else {
