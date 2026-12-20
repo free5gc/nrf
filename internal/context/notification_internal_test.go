@@ -2,6 +2,7 @@ package context
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 
+	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/mongoapi"
 )
@@ -101,6 +103,104 @@ func TestNotificationGroupFiltersWithoutGroup(t *testing.T) {
 	}
 	for i := range profiles {
 		require.Len(t, getNotificationFilters(&profiles[i]), 2)
+	}
+}
+
+// A valid group subscription must still match after NFRegister normalizes
+// the incoming profile and serializes the result for persistence.
+func TestRegistrationPreservesNotificationGroups(t *testing.T) {
+	savedConfig := factory.NrfConfig
+	t.Cleanup(func() {
+		factory.NrfConfig = savedConfig
+	})
+	factory.NrfConfig = &factory.Config{
+		Configuration: &factory.Configuration{
+			Sbi: &factory.Sbi{},
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		profile string
+		want    []string
+	}{
+		{
+			"PCF single group",
+			`{"nfType":"PCF","pcfInfo":{"groupId":"group-A","dnnList":["internet"]}}`,
+			[]string{"group-A"},
+		},
+		{
+			"CHF single group",
+			`{"nfType":"CHF","chfInfo":{"groupId":"group-A"}}`,
+			[]string{"group-A"},
+		},
+		{
+			"UDR supplementary list",
+			`{"nfType":"UDR","udrInfo":{"groupId":"group-A"},"udrInfoList":{"b":{"groupId":"group-B"}}}`,
+			[]string{"group-A", "group-B"},
+		},
+		{
+			"UDM list only",
+			`{"nfType":"UDM","udmInfoList":{"a":{"groupId":"group-A"}}}`,
+			[]string{"group-A"},
+		},
+		{
+			"AUSF list only",
+			`{"nfType":"AUSF","ausfInfoList":{"a":{"groupId":"group-A"}}}`,
+			[]string{"group-A"},
+		},
+		{
+			"PCF supplementary list",
+			`{"nfType":"PCF","pcfInfo":{"groupId":"group-A"},"pcfInfoList":{"b":{"groupId":"group-B"}}}`,
+			[]string{"group-A", "group-B"},
+		},
+		{
+			"PCF list only",
+			`{"nfType":"PCF","pcfInfoList":{"a":{"groupId":"group-A"}}}`,
+			[]string{"group-A"},
+		},
+		{
+			"CHF list only",
+			`{"nfType":"CHF","chfInfoList":{"a":{"groupId":"group-A"}}}`,
+			[]string{"group-A"},
+		},
+		{
+			"HSS list only",
+			`{"nfType":"HSS","hssInfoList":{"a":{"groupId":"group-A"}}}`,
+			[]string{"group-A"},
+		},
+		{
+			"PCF without any group",
+			`{"nfType":"PCF","pcfInfo":{"dnnList":["internet"]}}`,
+			nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input, normalized, reloaded models.Nrf_NFMgmt_NFProfile
+			require.NoError(t, json.Unmarshal([]byte(tc.profile), &input))
+			input.NfInstanceId = uuid.NewString()
+			input.NfStatus = models.Nrf_NFMgmt_NFStatus_REGISTERED
+			require.NoError(t, NnrfNFManagementDataModel(&normalized, &input))
+
+			raw, err := json.Marshal(normalized)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &reloaded))
+			require.Equal(t, tc.want, notificationGroupIDs(&reloaded))
+
+			filters := getNotificationFilters(&reloaded)
+			if len(tc.want) == 0 {
+				require.Len(t, filters, 2)
+			} else {
+				require.Len(t, filters, 3)
+				require.Equal(t, bson.M{
+					"subscrCond.nfType": reloaded.NfType,
+					"$or": bson.A{
+						bson.M{"subscrCond.nfGroupId": bson.M{"$in": tc.want}},
+						bson.M{"subscrCond.nfGroupIdList": bson.M{"$in": tc.want}},
+					},
+				}, filters[2])
+			}
+		})
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -309,6 +310,7 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 	if nfprofile.PcfInfo != nil {
 		var pcfInfo models.Nrf_NFMgmt_PcfInfo
 
+		pcfInfo.GroupId = nfprofile.PcfInfo.GroupId
 		if nfprofile.PcfInfo.DnnList != nil {
 			pcfInfo.DnnList = nfprofile.PcfInfo.DnnList
 		}
@@ -365,6 +367,7 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 	if nfprofile.ChfInfo != nil {
 		var chfInfo models.Nrf_NFMgmt_ChfInfo
 
+		chfInfo.GroupId = nfprofile.ChfInfo.GroupId
 		if nfprofile.ChfInfo.SupiRangeList != nil {
 			chfInfo.SupiRangeList = nfprofile.ChfInfo.SupiRangeList
 		}
@@ -376,6 +379,14 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 		}
 		nf.ChfInfo = &chfInfo
 	}
+	// Preserve the group-bearing info maps used by NfGroupCond and NfGroupListCond.
+	// NFProfile info lists may supplement a single info object or appear on their own (TS 29.510).
+	nf.UdrInfoList = maps.Clone(nfprofile.UdrInfoList)
+	nf.UdmInfoList = maps.Clone(nfprofile.UdmInfoList)
+	nf.AusfInfoList = maps.Clone(nfprofile.AusfInfoList)
+	nf.PcfInfoList = maps.Clone(nfprofile.PcfInfoList)
+	nf.ChfInfoList = maps.Clone(nfprofile.ChfInfoList)
+	nf.HssInfoList = maps.Clone(nfprofile.HssInfoList)
 	// nrfInfo
 	if nfprofile.NrfInfo != nil {
 		nf.NrfInfo = nfprofile.NrfInfo
