@@ -179,6 +179,8 @@ func TestPCFGroupNotificationLifecycleMongo(t *testing.T) {
 	c, _ = gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequestWithContext(ctx, http.MethodDelete, nfURI, nil)
 	p.HandleNFDeregisterRequest(c, profile.NfInstanceId)
+	// Flush the status as Gin's router normally does after the handler returns.
+	c.Writer.WriteHeaderNow()
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	require.Empty(t, recorder.Body.String())
 	count, err := collection.CountDocuments(ctx, filter)
