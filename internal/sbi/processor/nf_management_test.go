@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"sync/atomic"
@@ -417,4 +418,29 @@ func TestHeartBeatTimers(t *testing.T) {
 func TestSuspendGraceElapsed(t *testing.T) {
 	assert.False(t, suspendGraceElapsed(19*time.Second, 20*time.Second))
 	assert.True(t, suspendGraceElapsed(20*time.Second, 20*time.Second))
+}
+
+func TestNotificationProfileChanges(t *testing.T) {
+	before := &models.Nrf_NFMgmt_NFProfile{
+		NfInstanceId: "85eb217f-b989-4039-b445-ee5d77dc4ff2",
+		NfType:       models.Nrf_NFMgmt_NFType_PCF,
+		NfStatus:     models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		PcfInfo:      &models.Nrf_NFMgmt_PcfInfo{GroupId: "group-A"},
+	}
+	after := *before
+	after.PcfInfo = &models.Nrf_NFMgmt_PcfInfo{GroupId: "group-B"}
+	changes := notificationProfileChanges(before, &after)
+	require.Len(t, changes, 1)
+	require.Equal(t, models.ChangeType_REPLACE, changes[0].Op)
+	require.Equal(t, "/pcfInfo", changes[0].Path)
+	raw, err := json.Marshal(changes[0].NewValue)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"groupId":"group-B"}`, string(raw))
+
+	after.PcfInfo = nil
+	changes = notificationProfileChanges(before, &after)
+	require.Len(t, changes, 1)
+	require.Equal(t, models.ChangeType_REMOVE, changes[0].Op)
+	require.Equal(t, "/pcfInfo", changes[0].Path)
+	require.Nil(t, changes[0].NewValue)
 }
