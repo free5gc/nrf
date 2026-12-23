@@ -1063,8 +1063,6 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 
-	// make location header
-	locationHeaderValue := nrf_context.SetLocationHeader(nfProfile)
 	// Marshal nf to bson
 	tmp, err := json.Marshal(nf)
 	if err != nil {
@@ -1096,6 +1094,27 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	nfInstanceId := nf.NfInstanceId
 	filter := bson.M{"nfInstanceId": nfInstanceId}
 
+	// Prepare the OAuth certificate before publishing the registration. Profiles can outlive
+	// their certificates across NRF restarts; an existing certificate is reused on replacement.
+	if factory.NrfConfig.GetOAuth() {
+		profile, err := mongoapi.RestfulAPIGetOne(collName, filter)
+		if err == nil && (profile == nil || nfCertMissing(string(nf.NfType), nfInstanceId)) {
+			err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId)
+		}
+		if err != nil {
+			logger.NfmLog.Errorf("NFRegisterProcedure OAuth certificate err: %+v", err)
+			// TS 29.510 clauses 5.2.2.2.2 and 5.2.2.3.1A: internal errors fail registration/replacement.
+			problemDetails := &models.ProblemDetails{
+				Title:  "System failure",
+				Status: http.StatusInternalServerError,
+				Detail: err.Error(),
+				Cause:  "SYSTEM_FAILURE",
+			}
+			util.GinProblemJson(c, problemDetails)
+			return
+		}
+	}
+
 	// The heart-beat window opens in the write that stores the status, so no sweep sees one
 	// without the other. putData stays the response body, without the bookkeeping field.
 	stored := maps.Clone(putData)
@@ -1126,18 +1145,13 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		}
 	}
 
+	// SetLocationHeader also stores the NF URI, so it must follow certificate preparation.
+	locationHeaderValue := nrf_context.SetLocationHeader(nfProfile)
+
 	// The profile is stored: a dead subscriber must not fail the registration, or the NF retries forever.
 	if existed {
 		logger.NfmLog.Infoln("NFRegister NfProfile Update:", nfInstanceId)
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
-
-		// Profiles outlive NRF restarts, so one can outlast its certificate, and without it every access
-		// token request of the NF fails. Its re-registration is the moment to sign a new one.
-		if factory.NrfConfig.GetOAuth() && nfCertMissing(string(nf.NfType), nfInstanceId) {
-			if err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId); err != nil {
-				logger.NfmLog.Warnln(err)
-			}
-		}
 
 		c.Writer.Header().Add("Location", locationHeaderValue)
 		c.JSON(http.StatusOK, putData)
@@ -1147,13 +1161,6 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_REGISTERED, &nf)
 		c.Writer.Header().Add("Location", locationHeaderValue)
 
-		if factory.NrfConfig.GetOAuth() {
-			// Generate NF's pubkey certificate with root certificate
-			err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId)
-			if err != nil {
-				logger.NfmLog.Warnln(err)
-			}
-		}
 		c.JSON(http.StatusCreated, putData)
 		return
 	}
