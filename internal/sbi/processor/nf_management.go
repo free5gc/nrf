@@ -28,6 +28,7 @@ import (
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/nrf/internal/util"
 	"github.com/free5gc/nrf/pkg/factory"
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
 	timedecode "github.com/free5gc/util/mapstruct"
@@ -576,42 +577,131 @@ func (p *Processor) UpdateSubscriptionProcedure(
 	collName := "Subscriptions"
 	filter := bson.M{"subscriptionId": subscriptionID}
 
-	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
-		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
-		return nil, &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
-	}
-	response, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	subscription, err := mongoapi.RestfulAPIGetOne(collName, filter)
 	if err != nil {
 		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
-		return nil, &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
+		return nil, openapi.ProblemDetailsSystemFailure(err.Error())
 	}
-	return response, nil
+	if subscription == nil {
+		return nil, subscriptionNotFound(subscriptionID)
+	}
+
+	badPatch := openapi.ProblemDetailsMalformedReqSyntax("subscription patch must include replace /validityTime")
+	badPatch.Cause = "INVALID_MSG_FORMAT"
+	patch, err := jsonpatch.DecodePatch(patchJSON)
+	if err != nil {
+		badPatch.Detail = err.Error()
+		return nil, badPatch
+	}
+	// TS 29.510 5.2.2.5.6: replace validityTime; no other attribute may be updated.
+	subscriptionType := reflect.TypeFor[models.Nrf_NFMgmt_SubscriptionData]()
+	knownFields := make(map[string]bool, subscriptionType.NumField())
+	for i := 0; i < subscriptionType.NumField(); i++ {
+		name, _, _ := strings.Cut(subscriptionType.Field(i).Tag.Get("json"), ",")
+		knownFields[name] = true
+	}
+	filtered := make(jsonpatch.Patch, 0, len(patch))
+	hasReplace := false
+	for _, operation := range patch {
+		path, pathErr := operation.Path()
+		if pathErr != nil {
+			badPatch.Detail = pathErr.Error()
+			return nil, badPatch
+		}
+		if path != "" && !strings.HasPrefix(path, "/") {
+			badPatch.Detail = "path must be a JSON Pointer"
+			return nil, badPatch
+		}
+		if operation.Kind() == "test" {
+			filtered = append(filtered, operation)
+			continue
+		}
+		if path != "/validityTime" {
+			member, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+			member = strings.ReplaceAll(strings.ReplaceAll(member, "~1", "/"), "~0", "~")
+			// TS 29.500 5.2.7.2: discard instructions for unknown attributes.
+			if path != "" && !knownFields[member] {
+				continue
+			}
+			if member == "validityTime" {
+				badPatch.Detail = "validityTime must be replaced as a date-time string"
+				return nil, badPatch
+			}
+			return nil, openapi.ProblemDetailsForbidden("only validityTime may be updated", "MODIFICATION_NOT_ALLOWED")
+		}
+		if operation.Kind() == "move" {
+			from, fromErr := operation.From()
+			if fromErr != nil {
+				badPatch.Detail = fromErr.Error()
+				return nil, badPatch
+			}
+			if from != "/validityTime" {
+				return nil, openapi.ProblemDetailsForbidden("only validityTime may be updated", "MODIFICATION_NOT_ALLOWED")
+			}
+		}
+		filtered = append(filtered, operation)
+		hasReplace = hasReplace || operation.Kind() == "replace"
+	}
+	if !hasReplace {
+		return nil, badPatch
+	}
+	original, err := json.Marshal(subscription)
+	if err != nil {
+		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
+		return nil, openapi.ProblemDetailsSystemFailure(err.Error())
+	}
+	patched, err := filtered.Apply(original)
+	if err != nil {
+		badPatch.Detail = err.Error()
+		return nil, badPatch
+	}
+	var updated map[string]json.RawMessage
+	if err = json.Unmarshal(patched, &updated); err != nil {
+		badPatch.Detail = err.Error()
+		return nil, badPatch
+	}
+	var validityTime *time.Time
+	if err = json.Unmarshal(updated["validityTime"], &validityTime); err != nil || validityTime == nil {
+		badPatch.Detail = "validityTime must be a date-time string"
+		return nil, badPatch
+	}
+
+	coll := mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDBName).Collection(collName)
+	result, err := coll.UpdateOne(context.TODO(), filter,
+		bson.M{"$set": bson.M{"validityTime": validityTime.Format(time.RFC3339Nano)}})
+	if err != nil {
+		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
+		return nil, openapi.ProblemDetailsSystemFailure(err.Error())
+	}
+	if result.MatchedCount == 0 {
+		return nil, subscriptionNotFound(subscriptionID)
+	}
+	// The NRF accepts the requested validityTime, so step 2a requires 204, with no representation.
+	return nil, nil
 }
 
 func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) *models.ProblemDetails {
 	collName := "Subscriptions"
 	filter := bson.M{"subscriptionId": subscriptionID}
 
-	if err := mongoapi.RestfulAPIDeleteMany(collName, filter); err != nil {
+	coll := mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDBName).Collection(collName)
+	result, err := coll.DeleteOne(context.TODO(), filter)
+	if err != nil {
 		logger.NfmLog.Errorf("RemoveSubscriptionProcedure err: %+v", err)
-		return &models.ProblemDetails{
-			Title:  "System failure",
-			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
-			Cause:  "SYSTEM_FAILURE",
-		}
+		return openapi.ProblemDetailsSystemFailure(err.Error())
+	}
+	if result.DeletedCount == 0 {
+		return subscriptionNotFound(subscriptionID)
 	}
 	return nil
+}
+
+func subscriptionNotFound(subscriptionID string) *models.ProblemDetails {
+	return &models.ProblemDetails{
+		Status: http.StatusNotFound,
+		Cause:  "SUBSCRIPTION_NOT_FOUND",
+		Detail: fmt.Sprintf("Subscription[%s] not found", subscriptionID),
+	}
 }
 
 func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_context.UriList, *models.ProblemDetails) {
