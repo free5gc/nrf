@@ -96,8 +96,7 @@ func TestValidateHeartbeatRange(t *testing.T) {
 				Info: &Info{Version: "1.0.2"},
 				Configuration: &Configuration{
 					Sbi:             &Sbi{Scheme: "http", BindingIPv4: "127.0.0.1"},
-					MongoDBName:     "free5gc",
-					MongoDBUrl:      "mongodb://127.0.0.1:27017",
+					MongoDB:         &MongoDB{Name: "free5gc", Url: "mongodb://127.0.0.1:27017"},
 					Heartbeat:       tt.heartbeat,
 					DefaultPlmnId:   models.PlmnId{Mcc: "208", Mnc: "93"},
 					ServiceNameList: []string{"nnrf-nfm", "nnrf-disc"},

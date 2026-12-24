@@ -52,7 +52,7 @@ const (
 
 // NfProfileCollection returns the NF profile collection, for the operations mongoapi does not wrap.
 func NfProfileCollection() *mongo.Collection {
-	return mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDBName).Collection(NfProfileCollName)
+	return mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDB.Name).Collection(NfProfileCollName)
 }
 
 type NFContext interface {

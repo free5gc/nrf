@@ -176,8 +176,8 @@ func (a *NrfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *NrfApp) Start() {
-	if err := mongoapi.SetMongoDB(factory.NrfConfig.Configuration.MongoDBName,
-		factory.NrfConfig.Configuration.MongoDBUrl); err != nil {
+	if err := mongoapi.SetMongoDB(factory.NrfConfig.Configuration.MongoDB.Name,
+		factory.NrfConfig.Configuration.MongoDB.Url); err != nil {
 		logger.InitLog.Errorf("SetMongoDB failed: %+v", err)
 		return
 	}
