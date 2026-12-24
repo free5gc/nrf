@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 
-	"github.com/mitchellh/mapstructure"
 	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/nrf/internal/logger"
@@ -18,7 +18,10 @@ import (
 	"github.com/free5gc/util/mongoapi"
 )
 
-const NRF_NFINST_RES_URI_PREFIX = factory.NrfNfmResUriPrefix + "/nf-instances/"
+const (
+	nfInstanceListPath        = factory.NrfNfmResUriPrefix + "/nf-instances"
+	NRF_NFINST_RES_URI_PREFIX = nfInstanceListPath + "/"
+)
 
 func NnrfNFManagementDataModel(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.Nrf_NFMgmt_NFProfile) error {
 	if nfprofile.NfInstanceId != "" {
@@ -409,57 +412,24 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 	return nil
 }
 
-func GetNfInstanceURI(nfInstID string) string {
-	return factory.NrfConfig.GetSbiUri() + NRF_NFINST_RES_URI_PREFIX + nfInstID
+// GetNfInstanceListURI identifies the returned list representation, including its query parameters.
+func GetNfInstanceListURI(nfType string, limit int) string {
+	uri := factory.NrfConfig.GetSbiUri() + nfInstanceListPath
+	query := url.Values{}
+	if nfType != "" {
+		query.Set("nf-type", nfType)
+	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	if encoded := query.Encode(); encoded != "" {
+		uri += "?" + encoded
+	}
+	return uri
 }
 
-func SetLocationHeader(nfprofile *models.Nrf_NFMgmt_NFProfile) string {
-	var modifyUL UriList
-	var locationHeader []string
-
-	// set nfprofile location
-	locationHeader = append(locationHeader, GetNfInstanceURI(nfprofile.NfInstanceId))
-
-	collName := "urilist"
-	nfType := nfprofile.NfType
-	filter := bson.M{"nfType": nfType}
-
-	ul, err := mongoapi.RestfulAPIGetOne(collName, filter)
-	if err != nil {
-		logger.NfmLog.Errorf("SetLocationHeader err: %+v", err)
-	}
-
-	var originalUL UriList
-	if err1 := mapstructure.Decode(ul, &originalUL); err1 != nil {
-		logger.NfmLog.Errorf("SetLocationHeader err: %+v", err1)
-	}
-
-	// obtain location header = NF URI
-	nnrfUriList(&originalUL, &modifyUL, locationHeader)
-	modifyUL.NfType = nfprofile.NfType
-
-	tmp, err := json.Marshal(modifyUL)
-	if err != nil {
-		logger.NfmLog.Errorf("SetLocationHeader err: %+v", err)
-	}
-	putData := bson.M{}
-	err = json.Unmarshal(tmp, &putData)
-	if err != nil {
-		logger.NfmLog.Errorf("SetLocationHeader err: %+v", err)
-	}
-
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, putData)
-	if err != nil {
-		logger.NfmLog.Errorf("SetLocationHeader err: %+v", err)
-	} else {
-		if existed {
-			logger.NfmLog.Info("urilist update")
-		} else {
-			logger.NfmLog.Info("urilist create")
-		}
-	}
-
-	return locationHeader[0]
+func GetNfInstanceURI(nfInstID string) string {
+	return factory.NrfConfig.GetSbiUri() + NRF_NFINST_RES_URI_PREFIX + nfInstID
 }
 
 type NotificationTarget struct {
@@ -486,41 +456,6 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
 			TargetNfInstanceID: subscr.ReqNfInstanceId,
 		})
 	}
-}
-
-func nnrfUriList(originalUL *UriList, ul *UriList, location []string) {
-	var i int
-	var links *Links
-	var flag bool
-	var item []Item
-	flag = true
-	links = new(Links)
-	size := len(location) + len(originalUL.Link.Item)
-
-	// check duplicate
-	for i = 0; i < len(originalUL.Link.Item); i++ {
-		if originalUL.Link.Item[i].Href == location[0] {
-			flag = false
-		}
-	}
-
-	if flag {
-		item = make([]Item, size)
-		for i = 0; i < len(originalUL.Link.Item); i++ {
-			item[i].Href = originalUL.Link.Item[i].Href
-		}
-		for i = len(originalUL.Link.Item); i < len(location)+len(originalUL.Link.Item); i++ {
-			item[i].Href = location[i-len(originalUL.Link.Item)]
-		}
-	} else {
-		item = make([]Item, size-1)
-		for i = 0; i < len(originalUL.Link.Item); i++ {
-			item[i].Href = originalUL.Link.Item[i].Href
-		}
-	}
-
-	links.Item = item
-	ul.Link = *links
 }
 
 func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
@@ -669,23 +604,4 @@ func GetNotificationUri(nfProfile *models.Nrf_NFMgmt_NFProfile) []NotificationTa
 		setUriListByFilter(filter, &uriList)
 	}
 	return uriList
-}
-
-func NnrfUriListLimit(originalUL *UriList, limit int) {
-	// response limit
-
-	if limit <= 0 {
-		return
-	}
-
-	if limit < len(originalUL.Link.Item) {
-		var i int
-		links := new(Links)
-		item := make([]Item, limit)
-		for i = 0; i < limit; i++ {
-			item[i].Href = originalUL.Link.Item[i].Href
-		}
-		links.Item = item
-		originalUL.Link = *links
-	}
 }
