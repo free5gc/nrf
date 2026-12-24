@@ -458,7 +458,10 @@ func (p *Processor) HandleGetNFInstancesRequest(c *gin.Context, nfType string, l
 func (p *Processor) HandleRemoveSubscriptionRequest(c *gin.Context, subscriptionID string) {
 	logger.NfmLog.Infoln("Handle RemoveSubscription")
 
-	p.RemoveSubscriptionProcedure(subscriptionID)
+	if problemDetails := p.RemoveSubscriptionProcedure(subscriptionID); problemDetails != nil {
+		util.GinProblemJson(c, problemDetails)
+		return
+	}
 
 	c.Status(http.StatusNoContent)
 }
@@ -470,7 +473,11 @@ func (p *Processor) HandleUpdateSubscriptionRequest(
 ) {
 	logger.NfmLog.Infoln("Handle UpdateSubscription")
 
-	response := p.UpdateSubscriptionProcedure(subscriptionID, patchJSON)
+	response, problemDetails := p.UpdateSubscriptionProcedure(subscriptionID, patchJSON)
+	if problemDetails != nil {
+		util.GinProblemJson(c, problemDetails)
+		return
+	}
 	if response == nil {
 		c.Status(http.StatusNoContent)
 		return
@@ -549,27 +556,49 @@ func (p *Processor) CreateSubscriptionProcedure(
 	return putData, nil
 }
 
-func (p *Processor) UpdateSubscriptionProcedure(subscriptionID string, patchJSON []byte) map[string]interface{} {
+func (p *Processor) UpdateSubscriptionProcedure(
+	subscriptionID string,
+	patchJSON []byte,
+) (map[string]interface{}, *models.ProblemDetails) {
 	collName := "Subscriptions"
 	filter := bson.M{"subscriptionId": subscriptionID}
 
 	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
-		return nil
-	} else {
-		if response, err1 := mongoapi.RestfulAPIGetOne(collName, filter); err1 == nil {
-			return response
+		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
+		return nil, &models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
 		}
-		return nil
 	}
+	response, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	if err != nil {
+		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
+		return nil, &models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
+		}
+	}
+	return response, nil
 }
 
-func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) {
+func (p *Processor) RemoveSubscriptionProcedure(subscriptionID string) *models.ProblemDetails {
 	collName := "Subscriptions"
 	filter := bson.M{"subscriptionId": subscriptionID}
 
 	if err := mongoapi.RestfulAPIDeleteMany(collName, filter); err != nil {
 		logger.NfmLog.Errorf("RemoveSubscriptionProcedure err: %+v", err)
+		return &models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
+		}
 	}
+	return nil
 }
 
 func (p *Processor) GetNFInstancesProcedure(nfType string, limit int) (*nrf_context.UriList, *models.ProblemDetails) {
