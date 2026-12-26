@@ -783,6 +783,12 @@ func (p *Processor) UpdateNFInstanceProcedure(
 	// REGISTERED, or a concurrent sweep could re-suspend the instance on its stale timestamp.
 	if err = recordHeartBeat(nfInstanceID); err != nil {
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure record heart-beat err: %+v", err)
+		return nil, &models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: "Failed to record NF heartbeat",
+			Cause:  "SYSTEM_FAILURE",
+		}
 	}
 
 	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {

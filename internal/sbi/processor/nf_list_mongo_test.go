@@ -19,16 +19,16 @@ import (
 	"github.com/free5gc/util/mongoapi"
 )
 
-// Run against a disposable MongoDB database when NRF_ISSUE1389_MONGO_URI is set.
 // The only database dropped is the fresh, randomly named database owned by this test.
-func TestNFListSingleSourceMongo(t *testing.T) {
-	uri := os.Getenv("NRF_ISSUE1389_MONGO_URI")
+func setupNFProfileMongo(t *testing.T, env string) context.Context {
+	t.Helper()
+	uri := os.Getenv(env)
 	if uri == "" {
-		t.Skip("set NRF_ISSUE1389_MONGO_URI to run the MongoDB integration test")
+		t.Skipf("set %s to run the MongoDB integration test", env)
 	}
-	dbName := "nrf_issue1389_" + primitive.NewObjectID().Hex()
+	dbName := "nrf_test_" + primitive.NewObjectID().Hex()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	savedConfig, savedClient := factory.NrfConfig, mongoapi.Client
 	mongoapi.Client = nil
 	t.Cleanup(func() {
@@ -52,8 +52,13 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 		MongoDBName: dbName,
 		Sbi:         &factory.Sbi{Scheme: "http", RegisterIPv4: "127.0.0.1", Port: 8000},
 	}}
+	return ctx
+}
+
+func TestNFListSingleSourceMongo(t *testing.T) {
+	ctx := setupNFProfileMongo(t, "NRF_ISSUE1389_MONGO_URI")
 	const orphanID = "3c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
-	legacy := client.Database(dbName).Collection("urilist")
+	legacy := nrf_context.NfProfileCollection().Database().Collection("urilist")
 	_, err := legacy.InsertOne(ctx, bson.M{"nfType": "AMF", "_link": bson.M{"item": bson.A{
 		bson.M{"href": nrf_context.GetNfInstanceURI(orphanID)},
 		bson.M{"href": nrf_context.GetNfInstanceURI(listTestID)},
