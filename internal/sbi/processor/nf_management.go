@@ -1095,6 +1095,20 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	nfInstanceId := nf.NfInstanceId
 	filter := bson.M{"nfInstanceId": nfInstanceId}
 
+	// Issue the certificate before storing the profile or notifying subscribers.
+	if factory.NrfConfig.GetOAuth() {
+		if err := prepareNFCert(string(nf.NfType), nfInstanceId); err != nil {
+			logger.NfmLog.Errorf("NFRegisterProcedure OAuth certificate err: %+v", err)
+			util.GinProblemJson(c, &models.ProblemDetails{
+				Title:  "System failure",
+				Status: http.StatusInternalServerError,
+				Detail: "Failed to prepare NF OAuth certificate",
+				Cause:  "SYSTEM_FAILURE",
+			})
+			return
+		}
+	}
+
 	// The heart-beat window opens in the write that stores the status, so no sweep sees one
 	// without the other. putData stays the response body, without the bookkeeping field.
 	stored := maps.Clone(putData)
@@ -1130,14 +1144,6 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		logger.NfmLog.Infoln("NFRegister NfProfile Update:", nfInstanceId)
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_PROFILE_CHANGED, &nf)
 
-		// Profiles outlive NRF restarts, so one can outlast its certificate, and without it every access
-		// token request of the NF fails. Its re-registration is the moment to sign a new one.
-		if factory.NrfConfig.GetOAuth() && nfCertMissing(string(nf.NfType), nfInstanceId) {
-			if err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId); err != nil {
-				logger.NfmLog.Warnln(err)
-			}
-		}
-
 		c.Writer.Header().Add("Location", locationHeaderValue)
 		c.JSON(http.StatusOK, putData)
 		return
@@ -1146,19 +1152,23 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		p.notifySubscribers(models.Nrf_NFMgmt_NotificationEventType_REGISTERED, &nf)
 		c.Writer.Header().Add("Location", locationHeaderValue)
 
-		if factory.NrfConfig.GetOAuth() {
-			// Generate NF's pubkey certificate with root certificate
-			err = nrf_context.SignNFCert(string(nf.NfType), nfInstanceId)
-			if err != nil {
-				logger.NfmLog.Warnln(err)
-			}
-		}
 		c.JSON(http.StatusCreated, putData)
 		return
 	}
 }
 
-func nfCertMissing(nfType, nfInstanceID string) bool {
-	_, err := os.Stat(oauth.GetNFCertPath(factory.NrfConfig.GetCertBasePath(), nfType, nfInstanceID))
-	return errors.Is(err, fs.ErrNotExist)
+// Profiles may survive NRF restarts without their certificates. Only reuse an instance
+// certificate for a registered profile, since deregistration may leave a file behind.
+func prepareNFCert(nfType, nfInstanceID string) error {
+	profile, err := mongoapi.RestfulAPIGetOne(nrf_context.NfProfileCollName, bson.M{"nfInstanceId": nfInstanceID})
+	if err != nil {
+		return err
+	}
+	if profile != nil {
+		_, err = oauth.ParseCertFromPEM(oauth.GetNFCertPath(factory.NrfConfig.GetCertBasePath(), nfType, nfInstanceID))
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nrf_context.SignNFCert(nfType, nfInstanceID)
 }
