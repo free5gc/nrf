@@ -346,19 +346,6 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 			if len(ranges) == 0 {
 				return fmt.Errorf("bsfInfo.ipv6PrefixRanges must contain at least one range")
 			}
-			for i, prefixRange := range ranges {
-				start, err := ParseIPv6Prefix(prefixRange.Start)
-				if err != nil {
-					return fmt.Errorf("bsfInfo.ipv6PrefixRanges[%d].start: %w", i, err)
-				}
-				end, err := ParseIPv6Prefix(prefixRange.End)
-				if err != nil {
-					return fmt.Errorf("bsfInfo.ipv6PrefixRanges[%d].end: %w", i, err)
-				}
-				if start.Addr().Compare(IPv6PrefixLastAddr(end)) > 0 {
-					return fmt.Errorf("bsfInfo.ipv6PrefixRanges[%d]: start exceeds end", i)
-				}
-			}
 			bsfInfo.Ipv6PrefixRanges = ranges
 		}
 		nf.BsfInfo = &bsfInfo

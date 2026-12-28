@@ -154,6 +154,25 @@ func TestBSFIPv6PrefixDiscovery(t *testing.T) {
 func TestRegisterBSFIPv6PrefixRange(t *testing.T) {
 	mt := setupSingleSourceMock(t)
 	p := &Processor{}
+	mt.Run("replace profile without bsfInfo", func(mt *mtest.T) {
+		mongoapi.Client = mt.Client
+		mt.AddMockResponses(mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+			noSubscriberBatch(), noSubscriberBatch())
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
+			NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_BSF,
+			NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		})
+		require.Equal(mt, http.StatusOK, rec.Code, rec.Body.String())
+		assertCollections(mt, "update:NfProfile", "find:Subscriptions", "find:Subscriptions")
+		updates, err := mt.GetAllStartedEvents()[0].Command.Lookup("updates").Array().Values()
+		require.NoError(mt, err)
+		replacement := updates[0].Document().Lookup("u").Document()
+		require.Equal(mt, listTestID, replacement.Lookup("nfInstanceId").StringValue())
+		require.Zero(mt, replacement.Lookup("bsfInfo").Type)
+	})
+
 	for _, tc := range []struct {
 		end    string
 		status int
@@ -164,7 +183,8 @@ func TestRegisterBSFIPv6PrefixRange(t *testing.T) {
 		mt.Run(tc.end, func(mt *mtest.T) {
 			mongoapi.Client = mt.Client
 			if tc.status == http.StatusCreated {
-				mt.AddMockResponses(profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+				mt.AddMockResponses(mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1},
+					bson.E{Key: "upserted", Value: bson.A{bson.M{"index": 0, "_id": listTestID}}}),
 					noSubscriberBatch(), noSubscriberBatch())
 			}
 			rec := httptest.NewRecorder()
@@ -182,14 +202,18 @@ func TestRegisterBSFIPv6PrefixRange(t *testing.T) {
 				return
 			}
 			require.Equal(mt, nrf_context.GetNfInstanceURI(listTestID), rec.Header().Get("Location"))
-			assertCollections(mt, "find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions")
-			docs, err := mt.GetAllStartedEvents()[1].Command.Lookup("documents").Array().Values()
+			assertCollections(mt, "update:NfProfile", "find:Subscriptions", "find:Subscriptions")
+			docs, err := mt.GetAllStartedEvents()[0].Command.Lookup("updates").Array().Values()
 			require.NoError(mt, err)
-			ranges, err := docs[0].Document().Lookup("bsfInfo", "ipv6PrefixRanges").Array().Values()
+			ranges, err := docs[0].Document().Lookup("u", "bsfInfo", "ipv6PrefixRanges").Array().Values()
 			require.NoError(mt, err)
 			require.Len(mt, ranges, 1)
-			require.Equal(mt, "7fff::/16", ranges[0].Document().Lookup("start").StringValue())
-			require.Equal(mt, tc.end, ranges[0].Document().Lookup("end").StringValue())
+			bounds := ranges[0].Document()
+			require.Equal(mt, "170135991163610696904058773219554885632", bounds.Lookup("start").StringValue())
+			require.Equal(mt, "170141183460469231750134047789593657343", bounds.Lookup("end").StringValue())
+			require.Equal(mt, "7fff::/16", bounds.Lookup("prefixes", "start").StringValue())
+			require.Equal(mt, tc.end, bounds.Lookup("prefixes", "end").StringValue())
+			require.Contains(mt, rec.Body.String(), tc.end)
 		})
 	}
 }

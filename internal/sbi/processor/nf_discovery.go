@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/big"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -147,6 +146,10 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 		return
 	}
 
+	for _, profile := range nfProfilesRaw {
+		restoreBSFRanges(profile)
+	}
+
 	// nfProfile data for response
 	var nfProfilesStruct []models.Nrf_NFDisc_NFProfile
 	if err = timedecode.Decode(nfProfilesRaw, &nfProfilesStruct); err != nil {
@@ -169,7 +172,7 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 		})
 	}
 
-	// handle ipv4 & ipv6
+	// handle IPv4
 	if queryParameters["target-nf-type"][0] == "BSF" {
 		for i := range nfProfilesStruct {
 			nfProfile := &nfProfilesStruct[i]
@@ -185,14 +188,6 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 						logger.DiscLog.Warnln("ipv4IntEnd Atoi Error: ", errAtoi)
 					}
 					nfProfile.BsfInfo.Ipv4AddressRanges[addressRange].End = nrf_context.Ipv4IntToIpv4String(int64(ipv4IntEnd))
-				}
-			}
-
-			if nfProfile.BsfInfo != nil {
-				for i := range nfProfile.BsfInfo.Ipv6PrefixRanges {
-					prefixRange := &nfProfile.BsfInfo.Ipv6PrefixRanges[i]
-					prefixRange.Start = storedIPv6Prefix(prefixRange.Start)
-					prefixRange.End = storedIPv6Prefix(prefixRange.End)
 				}
 			}
 		}
@@ -213,23 +208,13 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 	c.JSON(http.StatusOK, searchResult)
 }
 
-// storedIPv6Prefix converts legacy decimal endpoints to single-address prefixes.
-func storedIPv6Prefix(value string) string {
-	if number, ok := new(big.Int).SetString(value, 10); ok {
-		if address := nrf_context.Ipv6IntToIpv6String(number); address != "" {
-			return address + "/128"
-		}
-	}
-	return value
-}
-
 func bsfServesIPv6Prefix(info *models.Nrf_NFMgmt_BsfInfo, start, end netip.Addr) bool {
 	if info == nil || info.Ipv6PrefixRanges == nil {
 		return true
 	}
 	for _, prefixRange := range info.Ipv6PrefixRanges {
-		rangeStart, startErr := nrf_context.ParseIPv6Prefix(storedIPv6Prefix(prefixRange.Start))
-		rangeEnd, endErr := nrf_context.ParseIPv6Prefix(storedIPv6Prefix(prefixRange.End))
+		rangeStart, startErr := nrf_context.ParseIPv6Prefix(prefixRange.Start)
+		rangeEnd, endErr := nrf_context.ParseIPv6Prefix(prefixRange.End)
 		if startErr == nil && endErr == nil &&
 			rangeStart.Addr().Compare(start) <= 0 && nrf_context.IPv6PrefixLastAddr(rangeEnd).Compare(end) >= 0 {
 			return true
