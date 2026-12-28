@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math/big"
 	"net/http"
 	"os"
 	"reflect"
@@ -170,6 +171,7 @@ func claimStaleNfProfiles(ctx context.Context, coll *mongo.Collection, from stri
 			break
 		}
 
+		restoreBSFRanges(raw)
 		var nfProfiles []models.Nrf_NFMgmt_NFProfile
 		if err = timedecode.Decode([]map[string]interface{}{raw}, &nfProfiles); err != nil || len(nfProfiles) == 0 {
 			logger.NfmLog.Errorf("Suspended NF profile decode error: %+v", err)
@@ -729,6 +731,7 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		return nil, nfProfileNotFound(nfInstanceID)
 	}
 
+	restoreBSFRanges(nf)
 	// apply the JSON Patch to the original NF profile
 	currentJSON, err := json.Marshal(nf)
 	if err != nil {
@@ -779,6 +782,14 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		return nil, patchRejection(err)
 	}
 
+	if patchedProfile.NfType == models.Nrf_NFMgmt_NFType_BSF && patchedProfile.BsfInfo != nil &&
+		patchedProfile.BsfInfo.Ipv6PrefixRanges != nil && patchesBSFRanges(patch) {
+		patchJSON, err = bsfRangePatch(patch, patchedProfile.BsfInfo.Ipv6PrefixRanges)
+		if err != nil {
+			return nil, patchRejection(err)
+		}
+	}
+
 	// The NFUpdate is the heart-beat (TS 29.510 clause 5.2.2.3.2). Stamp it before the patch stores
 	// REGISTERED, or a concurrent sweep could re-suspend the instance on its stale timestamp.
 	if err = recordHeartBeat(nfInstanceID); err != nil {
@@ -822,6 +833,7 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure settle suspension err: %+v", err)
 	}
 
+	restoreBSFRanges(nf)
 	nf = withoutBookkeeping(nf)
 
 	nfProfilesRaw := []map[string]interface{}{
@@ -1012,7 +1024,97 @@ func (p *Processor) GetNFInstanceProcedure(c *gin.Context, nfInstanceID string) 
 		util.GinProblemJson(c, problemDetails)
 		return
 	}
+	restoreBSFRanges(response)
 	c.JSON(http.StatusOK, withoutBookkeeping(response))
+}
+
+func patchesBSFRanges(patch jsonpatch.Patch) bool {
+	for _, op := range patch {
+		path, err := op.Path()
+		if err != nil {
+			continue
+		}
+		if path == "" || path == "/bsfInfo" || strings.HasPrefix(path, "/bsfInfo/ipv6PrefixRanges") {
+			return true
+		}
+	}
+	return false
+}
+
+// Include the decimal bounds in the same write as a change to the registered prefixes.
+func bsfRangePatch(patch jsonpatch.Patch, ranges []models.Nrf_NFMgmt_Ipv6PrefixRange) ([]byte, error) {
+	stored, err := storedBSFRanges(ranges)
+	if err != nil {
+		return nil, err
+	}
+	value, err := json.Marshal(stored)
+	if err != nil {
+		return nil, err
+	}
+	op := json.RawMessage(`"replace"`)
+	path := json.RawMessage(`"/bsfInfo/ipv6PrefixRanges"`)
+	raw := json.RawMessage(value)
+	return json.Marshal(append(patch, jsonpatch.Operation{"op": &op, "path": &path, "value": &raw}))
+}
+
+// Older NRFs read decimal bounds. Keep the original prefixes with each interval
+// so discovery and profile retrieval can return the registered prefix lengths.
+func storedBSFRanges(ranges []models.Nrf_NFMgmt_Ipv6PrefixRange) ([]bson.M, error) {
+	if len(ranges) == 0 {
+		return nil, fmt.Errorf("bsfInfo.ipv6PrefixRanges must contain at least one range")
+	}
+	stored := make([]bson.M, 0, len(ranges))
+	for _, r := range ranges {
+		start, err := nrf_context.ParseIPv6Prefix(r.Start)
+		if err != nil {
+			return nil, err
+		}
+		end, err := nrf_context.ParseIPv6Prefix(r.End)
+		if err != nil {
+			return nil, err
+		}
+		last := nrf_context.IPv6PrefixLastAddr(end)
+		if start.Addr().Compare(last) > 0 {
+			return nil, fmt.Errorf("IPv6 range start exceeds end")
+		}
+		stored = append(stored, bson.M{
+			"start":    new(big.Int).SetBytes(start.Addr().AsSlice()).String(),
+			"end":      new(big.Int).SetBytes(last.AsSlice()).String(),
+			"prefixes": r,
+		})
+	}
+	return stored, nil
+}
+
+// storedIPv6Prefix converts legacy decimal endpoints to single-address prefixes.
+func storedIPv6Prefix(value string) string {
+	if number, ok := new(big.Int).SetString(value, 10); ok {
+		if address := nrf_context.Ipv6IntToIpv6String(number); address != "" {
+			return address + "/128"
+		}
+	}
+	return value
+}
+
+// restoreBSFRanges operates on a freshly decoded MongoDB profile before API processing.
+func restoreBSFRanges(profile map[string]interface{}) {
+	info, _ := profile["bsfInfo"].(map[string]interface{})
+	ranges, _ := info["ipv6PrefixRanges"].(bson.A)
+	for i, item := range ranges {
+		bounds, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if prefixes, ok := bounds["prefixes"].(map[string]interface{}); ok {
+			ranges[i] = prefixes
+			continue
+		}
+		for _, key := range []string{"start", "end"} {
+			if value, ok := bounds[key].(string); ok {
+				bounds[key] = storedIPv6Prefix(value)
+			}
+		}
+	}
 }
 
 func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NFMgmt_NFProfile) {
@@ -1100,8 +1202,28 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	stored := maps.Clone(putData)
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
-	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	var existed bool
+	if nf.NfType == models.Nrf_NFMgmt_NFType_BSF {
+		if nf.BsfInfo != nil && len(nf.BsfInfo.Ipv6PrefixRanges) > 0 {
+			ranges, rangeErr := storedBSFRanges(nf.BsfInfo.Ipv6PrefixRanges)
+			if rangeErr != nil {
+				util.GinProblemJson(c, &models.ProblemDetails{
+					Title: "Invalid IPv6 range", Status: http.StatusBadRequest, Detail: rangeErr.Error(),
+				})
+				return
+			}
+			info := maps.Clone(putData["bsfInfo"].(map[string]interface{}))
+			info["ipv6PrefixRanges"] = ranges
+			stored["bsfInfo"] = info
+		}
+		// TS 29.510 §5.2.2.3.1: a PUT replaces the profile, including omitted BSF restrictions.
+		var result *mongo.UpdateResult
+		result, err = nrf_context.NfProfileCollection().ReplaceOne(c, filter, stored,
+			options.Replace().SetUpsert(true))
+		existed = err == nil && result.MatchedCount > 0
+	} else {
+		existed, err = mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	}
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
@@ -1114,7 +1236,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// $set keeps the suspension bookkeeping of a profile stored before this PUT.
-	if existed {
+	if existed && nf.NfType != models.Nrf_NFMgmt_NFType_BSF {
 		action := suspensionClear
 		if nf.NfStatus == models.Nrf_NFMgmt_NFStatus_SUSPENDED {
 			action = suspensionAdopt

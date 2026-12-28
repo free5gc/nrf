@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 
@@ -343,23 +342,11 @@ func nnrfNFManagementOption(nf *models.Nrf_NFMgmt_NFProfile, nfprofile *models.N
 			}
 			bsfInfo.Ipv4AddressRanges = Ipv4Range
 		}
-		if nfprofile.BsfInfo.Ipv6PrefixRanges != nil {
-			Ipv6Range := make([]models.Nrf_NFMgmt_Ipv6PrefixRange, len(nfprofile.BsfInfo.Ipv6PrefixRanges))
-			for i := 0; i < len(nfprofile.BsfInfo.Ipv6PrefixRanges); i++ {
-				startIP := net.ParseIP(nfprofile.BsfInfo.Ipv6PrefixRanges[i].Start)
-				if startIP == nil {
-					return fmt.Errorf("invalid IPv6 prefix range start: %q",
-						nfprofile.BsfInfo.Ipv6PrefixRanges[i].Start)
-				}
-				endIP := net.ParseIP(nfprofile.BsfInfo.Ipv6PrefixRanges[i].End)
-				if endIP == nil {
-					return fmt.Errorf("invalid IPv6 prefix range end: %q",
-						nfprofile.BsfInfo.Ipv6PrefixRanges[i].End)
-				}
-				Ipv6Range[i].Start = Ipv6ToInt(nfprofile.BsfInfo.Ipv6PrefixRanges[i].Start).String()
-				Ipv6Range[i].End = Ipv6ToInt(nfprofile.BsfInfo.Ipv6PrefixRanges[i].End).String()
+		if ranges := nfprofile.BsfInfo.Ipv6PrefixRanges; ranges != nil {
+			if len(ranges) == 0 {
+				return fmt.Errorf("bsfInfo.ipv6PrefixRanges must contain at least one range")
 			}
-			bsfInfo.Ipv6PrefixRanges = Ipv6Range
+			bsfInfo.Ipv6PrefixRanges = ranges
 		}
 		nf.BsfInfo = &bsfInfo
 	}
