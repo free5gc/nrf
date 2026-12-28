@@ -1,14 +1,8 @@
-/*
- * NRF UriList
- */
-
 package context
 
-import (
-	"github.com/free5gc/openapi/models"
-)
-
+// UriList is the NFListRetrieval response (TS 29.510 clause 6.1.6.2.25).
+// Omit _links for an empty list; always report totalItemCount, including zero.
 type UriList struct {
-	NfType models.Nrf_NFMgmt_NFType `json:"nfType,omitempty" bson:"nfType,omitempty"`
-	Link   Links                    `json:"_link" bson:"_link" mapstructure:"_link"`
+	Link           *Links `json:"_links,omitempty"`
+	TotalItemCount int    `json:"totalItemCount"`
 }

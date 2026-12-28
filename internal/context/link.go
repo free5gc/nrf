@@ -5,5 +5,6 @@
 package context
 
 type Links struct {
-	Item []Item `json:"item" bson:"item"`
+	Self Item   `json:"self" bson:"self"`
+	Item []Item `json:"item,omitempty" bson:"item,omitempty"`
 }

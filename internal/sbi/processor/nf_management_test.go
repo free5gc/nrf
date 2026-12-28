@@ -30,18 +30,13 @@ import (
 	"github.com/free5gc/util/mongoapi"
 )
 
-// TS 29.510 clauses 5.2.2.2.2 and 5.2.2.3.1A require 500 with ProblemDetails on internal
+// TS 29.510 V17.13.0 clauses 5.2.2.2.2 and 5.2.2.3.1 require 500 with ProblemDetails on internal
 // registration/replacement errors. Exercise real certificate signing, mocking only MongoDB.
 func TestNFRegisterCertificate(t *testing.T) {
-	savedConfig, savedContext, savedClient := factory.NrfConfig, *nrf_context.GetSelf(), mongoapi.Client
-	t.Cleanup(func() {
-		factory.NrfConfig = savedConfig
-		*nrf_context.GetSelf() = savedContext
-		mongoapi.Client = savedClient
-	})
-	mongoapi.Client = nil
-	require.NoError(t, mongoapi.SetMongoDB("nrf_registration_test", "mongodb://127.0.0.1:1"))
-	require.NoError(t, mongoapi.Client.Disconnect(context.Background()))
+	mt := setupSingleSourceMock(t)
+	savedContext := *nrf_context.GetSelf()
+	t.Cleanup(func() { *nrf_context.GetSelf() = savedContext })
+	factory.NrfConfig.Configuration.DefaultPlmnId = models.PlmnId{Mcc: "208", Mnc: "93"}
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -52,25 +47,28 @@ func TestNFRegisterCertificate(t *testing.T) {
 	root.IsCA, root.BasicConstraintsValid = true, true
 	root.KeyUsage = x509.KeyUsageCertSign
 
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
 	for _, tc := range []struct {
-		name                                                  string
-		oauth, existed, certPresent, signFailure, readFailure bool
-		wantStatus                                            int
+		name                                                                  string
+		existed, certPresent, signFailure, readFailure, disabled, invalidCert bool
+		wantStatus                                                            int
 	}{
-		{"create signing failure", true, false, false, true, false, http.StatusInternalServerError},
-		{"update signing failure", true, true, false, true, false, http.StatusInternalServerError},
-		{"create success", true, false, false, false, false, http.StatusCreated},
-		{"update restores missing certificate", true, true, false, false, false, http.StatusOK},
-		{"update reuses certificate", true, true, true, true, false, http.StatusOK},
-		{"create replaces leftover certificate", true, false, true, false, false, http.StatusCreated},
-		{"create without OAuth", false, false, false, true, false, http.StatusCreated},
-		{"update without OAuth", false, true, false, true, false, http.StatusOK},
-		{"profile lookup failure", true, false, false, false, true, http.StatusInternalServerError},
+		{name: "create signing failure", signFailure: true, wantStatus: 500},
+		{name: "update signing failure", existed: true, signFailure: true, wantStatus: 500},
+		{name: "create success", wantStatus: 201},
+		{name: "update restores missing certificate", existed: true, wantStatus: 200},
+		{name: "update reuses certificate", existed: true, certPresent: true, signFailure: true, wantStatus: 200},
+		{name: "create replaces leftover certificate", certPresent: true, wantStatus: 201},
+		{name: "create without OAuth", disabled: true, signFailure: true, wantStatus: 201},
+		{name: "update without OAuth", disabled: true, existed: true, signFailure: true, wantStatus: 200},
+		{name: "profile lookup failure", readFailure: true, wantStatus: 500},
+		{name: "invalid certificate file", existed: true, invalidCert: true, wantStatus: 500},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			dir := mt.TempDir()
-			profile := validTestNfProfile()
+			profile := models.Nrf_NFMgmt_NFProfile{
+				NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
+				NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED, Ipv4Addresses: []string{"127.0.0.18"},
+			}
 			certPath := oauth.GetNFCertPath(dir, string(profile.NfType), profile.NfInstanceId)
 			_, err := oauth.GenerateCertificate("AMF", "", oauth.GetNFCertPath(dir, "AMF", ""),
 				&key.PublicKey, root, key)
@@ -82,41 +80,32 @@ func TestNFRegisterCertificate(t *testing.T) {
 				previousCert, err = os.ReadFile(certPath)
 				require.NoError(mt, err)
 			}
+			if tc.invalidCert {
+				require.NoError(mt, os.Mkdir(certPath, 0o700))
+			}
 			var certAtFirstWrite []byte
 			mt.ResetClient(options.Client().SetMonitor(&event.CommandMonitor{
 				Started: func(_ context.Context, e *event.CommandStartedEvent) {
-					if tc.oauth && certAtFirstWrite == nil && (e.CommandName == "insert" || e.CommandName == "update") {
+					if !tc.disabled && certAtFirstWrite == nil && (e.CommandName == "insert" || e.CommandName == "update") {
 						certAtFirstWrite, err = os.ReadFile(certPath)
 						assert.NoError(mt, err, "certificate must exist before any registration write")
 					}
 				},
 			}))
 			mongoapi.Client = mt.Client
-			factory.NrfConfig = &factory.Config{Configuration: &factory.Configuration{
-				Sbi: &factory.Sbi{
-					Scheme: "http", RegisterIPv4: "127.0.0.10", Port: 8000,
-					OAuth: tc.oauth, NfCertBasePath: dir,
-				},
-				MongoDBName: "nrf_registration_test",
-			}}
+			factory.NrfConfig.Configuration.Sbi.OAuth = !tc.disabled
+			factory.NrfConfig.Configuration.Sbi.NfCertBasePath = dir
 			*nrf_context.GetSelf() = nrf_context.NRFContext{RootCert: root, RootPrivKey: key}
 			if tc.signFailure {
 				nrf_context.GetSelf().RootPrivKey = wrongKey
 			}
 
-			var stored []bson.D
+			findProfile := profileBatch()
 			if tc.existed {
-				stored = []bson.D{
-					{
-						{Key: "nfInstanceId", Value: profile.NfInstanceId},
-						{Key: "nfType", Value: "AMF"},
-						{Key: "nfStatus", Value: "SUSPENDED"},
-					},
-				}
+				findProfile = profileBatch(testProfile(listTestID, "AMF", "SUSPENDED"))
 			}
-			findProfile := mtest.CreateCursorResponse(0, "nrf_registration_test.NfProfile", mtest.FirstBatch, stored...)
 			success := mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}, bson.E{Key: "nModified", Value: 1})
-			if tc.oauth {
+			if !tc.disabled {
 				if tc.readFailure {
 					mt.AddMockResponses(mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 123, Message: "read failed"}))
 				} else {
@@ -127,12 +116,7 @@ func TestNFRegisterCertificate(t *testing.T) {
 			if tc.existed {
 				mt.AddMockResponses(success) // Clear suspension bookkeeping after the profile write.
 			}
-			findURIList := mtest.CreateCursorResponse(0, "nrf_registration_test.urilist", mtest.FirstBatch)
-			mt.AddMockResponses(findURIList, findURIList, success)
-			// The profile has one service: look up subscriptions by NF type, instance ID and service name.
-			for i := 0; i < 3; i++ {
-				mt.AddMockResponses(mtest.CreateCursorResponse(0, "nrf_registration_test.Subscriptions", mtest.FirstBatch))
-			}
+			mt.AddMockResponses(noSubscriberBatch(), noSubscriberBatch())
 
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
@@ -145,31 +129,32 @@ func TestNFRegisterCertificate(t *testing.T) {
 				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &problem))
 				assert.EqualValues(mt, http.StatusInternalServerError, problem.Status)
 				assert.Equal(mt, "SYSTEM_FAILURE", problem.Cause)
-				if tc.readFailure {
-					assert.Contains(mt, problem.Detail, "read failed")
-				} else {
-					assert.Contains(mt, problem.Detail, "sign NF cert")
-				}
+				assert.Contains(mt, problem.Detail, "OAuth certificate")
+				assert.NotContains(mt, problem.Detail, dir)
 				assert.Equal(mt, "application/problem+json", recorder.Header().Get("Content-Type"))
 				assert.Empty(mt, recorder.Header().Get("Location"))
-				// Only the profile preflight read is allowed: no profile/urilist writes or subscription queries.
-				events := mt.GetAllStartedEvents()
-				require.Len(mt, events, 1)
-				assert.Equal(mt, "find", events[0].CommandName)
-				assert.Equal(mt, "NfProfile", events[0].Command.Lookup("find").StringValue())
-				_, err = os.Stat(certPath)
-				assert.ErrorIs(mt, err, os.ErrNotExist)
+				// No profile writes or subscriber lookups on failure.
+				assertCollections(mt, "find:NfProfile")
+				if tc.invalidCert {
+					require.DirExists(mt, certPath)
+				} else {
+					require.NoFileExists(mt, certPath)
+				}
 				return
 			}
 
-			assert.Equal(mt, nrf_context.GetNfInstanceURI(profile.NfInstanceId), recorder.Header().Get("Location"))
+			if !tc.existed {
+				assert.Equal(mt, listTestURI+"/"+listTestID, recorder.Header().Get("Location"))
+			}
+
 			var response models.Nrf_NFMgmt_NFProfile
 			require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &response))
 			assert.Equal(mt, profile.NfInstanceId, response.NfInstanceId)
 			assert.Equal(mt, profile.NfStatus, response.NfStatus)
+			assert.Positive(mt, response.HeartBeatTimer)
 			assert.NotContains(mt, recorder.Body.String(), nrf_context.LastHeartBeatField)
 			assert.Empty(mt, mt.GetAllFailedEvents())
-			if !tc.oauth {
+			if tc.disabled {
 				_, err = os.Stat(certPath)
 				assert.ErrorIs(mt, err, os.ErrNotExist)
 				return
