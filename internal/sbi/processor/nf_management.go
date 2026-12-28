@@ -600,6 +600,10 @@ func (p *Processor) UpdateSubscriptionProcedure(
 		name, _, _ := strings.Cut(subscriptionType.Field(i).Tag.Get("json"), ",")
 		knownFields[name] = true
 	}
+	memberName := func(pointer string) string {
+		member, _, _ := strings.Cut(strings.TrimPrefix(pointer, "/"), "/")
+		return strings.ReplaceAll(strings.ReplaceAll(member, "~1", "/"), "~0", "~")
+	}
 	filtered := make(jsonpatch.Patch, 0, len(patch))
 	hasReplace := false
 	for _, operation := range patch {
@@ -612,13 +616,28 @@ func (p *Processor) UpdateSubscriptionProcedure(
 			badPatch.Detail = "path must be a JSON Pointer"
 			return nil, badPatch
 		}
-		if operation.Kind() == "test" {
+		kind := operation.Kind()
+		if kind == "test" {
+			if _, valueErr := operation.ValueInterface(); valueErr != nil {
+				badPatch.Detail = valueErr.Error()
+				return nil, badPatch
+			}
 			filtered = append(filtered, operation)
 			continue
 		}
+		if kind == "move" {
+			from, fromErr := operation.From()
+			if fromErr != nil {
+				badPatch.Detail = fromErr.Error()
+				return nil, badPatch
+			}
+			// Move removes its source even when its destination is an unknown attribute.
+			if from != "/validityTime" && (from == "" || knownFields[memberName(from)] || path == "/validityTime") {
+				return nil, openapi.ProblemDetailsForbidden("only validityTime may be updated", "MODIFICATION_NOT_ALLOWED")
+			}
+		}
 		if path != "/validityTime" {
-			member, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
-			member = strings.ReplaceAll(strings.ReplaceAll(member, "~1", "/"), "~0", "~")
+			member := memberName(path)
 			// TS 29.500 5.2.7.2: discard instructions for unknown attributes.
 			if path != "" && !knownFields[member] {
 				continue
@@ -629,18 +648,8 @@ func (p *Processor) UpdateSubscriptionProcedure(
 			}
 			return nil, openapi.ProblemDetailsForbidden("only validityTime may be updated", "MODIFICATION_NOT_ALLOWED")
 		}
-		if operation.Kind() == "move" {
-			from, fromErr := operation.From()
-			if fromErr != nil {
-				badPatch.Detail = fromErr.Error()
-				return nil, badPatch
-			}
-			if from != "/validityTime" {
-				return nil, openapi.ProblemDetailsForbidden("only validityTime may be updated", "MODIFICATION_NOT_ALLOWED")
-			}
-		}
 		filtered = append(filtered, operation)
-		hasReplace = hasReplace || operation.Kind() == "replace"
+		hasReplace = hasReplace || kind == "replace"
 	}
 	if !hasReplace {
 		return nil, badPatch
@@ -667,14 +676,24 @@ func (p *Processor) UpdateSubscriptionProcedure(
 	}
 
 	coll := mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDBName).Collection(collName)
-	result, err := coll.UpdateOne(context.TODO(), filter,
+	// Apply the patch only to the validityTime against which it was evaluated.
+	writeFilter := bson.M{"subscriptionId": subscriptionID, "validityTime": bson.M{"$eq": subscription["validityTime"]}}
+	result, err := coll.UpdateOne(context.TODO(), writeFilter,
 		bson.M{"$set": bson.M{"validityTime": validityTime.Format(time.RFC3339Nano)}})
 	if err != nil {
 		logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", err)
 		return nil, openapi.ProblemDetailsSystemFailure(err.Error())
 	}
 	if result.MatchedCount == 0 {
-		return nil, subscriptionNotFound(subscriptionID)
+		current, lookupErr := mongoapi.RestfulAPIGetOne(collName, filter)
+		if lookupErr != nil {
+			logger.NfmLog.Errorf("UpdateSubscriptionProcedure err: %+v", lookupErr)
+			return nil, openapi.ProblemDetailsSystemFailure(lookupErr.Error())
+		}
+		if current == nil {
+			return nil, subscriptionNotFound(subscriptionID)
+		}
+		return nil, openapi.ProblemDetailsConflict("subscription changed while applying the patch")
 	}
 	// The NRF accepts the requested validityTime, so step 2a requires 204, with no representation.
 	return nil, nil

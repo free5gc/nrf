@@ -34,12 +34,13 @@ func TestSubscriptionDatabaseResults(t *testing.T) {
 	factory.NrfConfig = &factory.Config{Configuration: &factory.Configuration{MongoDBName: "nrf_subscription_test"}}
 
 	const newValidity = "2027-01-01T00:00:00Z"
+	const oldValidity = "2026-12-31T00:00:00Z"
 	const validPatch = `[{"op":"replace","path":"/validityTime","value":"` + newValidity + `"}]`
 	original := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch,
 		bson.D{
 			{Key: "subscriptionId", Value: "sub-1"},
 			{Key: "nfStatusNotificationUri", Value: "http://nf.example/callback"},
-			{Key: "validityTime", Value: "2026-12-31T00:00:00Z"},
+			{Key: "validityTime", Value: oldValidity},
 			{Key: "validitytime", Value: "2027-12-31T00:00:00Z"}, // Unknown, case-sensitive JSON member.
 		})
 	missing := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch)
@@ -100,6 +101,27 @@ func TestSubscriptionDatabaseResults(t *testing.T) {
 			[]string{"find"},
 		},
 		{
+			"PATCH failed test prevents write",
+			validPatch[:len(validPatch)-1] + `,{"op":"test","path":"/subscriptionId","value":"other"}]`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH test missing value",
+			`[{"op":"test","path":"/reqNfInstanceId"},` + validPatch[1:],
+			[]bson.D{original, success},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH move from protected field to unknown attribute",
+			`[{"op":"move","from":"/nfStatusNotificationUri","path":"/unknown"},` + validPatch[1:],
+			[]bson.D{original, success},
+			http.StatusForbidden, "MODIFICATION_NOT_ALLOWED",
+			[]string{"find"},
+		},
+		{
 			"PATCH missing subscription", validPatch,
 			[]bson.D{missing},
 			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND",
@@ -119,9 +141,22 @@ func TestSubscriptionDatabaseResults(t *testing.T) {
 		},
 		{
 			"PATCH deleted before write", validPatch,
-			[]bson.D{original, noMatch},
+			[]bson.D{original, noMatch, missing},
 			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND",
-			[]string{"find", "update"},
+			[]string{"find", "update", "find"},
+		},
+		{
+			"PATCH changed before write", validPatch,
+			[]bson.D{original, noMatch, mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions",
+				mtest.FirstBatch, bson.D{{Key: "subscriptionId", Value: "sub-1"}, {Key: "validityTime", Value: newValidity}})},
+			http.StatusConflict, "",
+			[]string{"find", "update", "find"},
+		},
+		{
+			"PATCH conflict lookup failure", validPatch,
+			[]bson.D{original, noMatch, readFailure},
+			http.StatusInternalServerError, "SYSTEM_FAILURE",
+			[]string{"find", "update", "find"},
 		},
 		{
 			"PATCH accepted validity time", validPatch,
@@ -179,7 +214,9 @@ func TestSubscriptionDatabaseResults(t *testing.T) {
 				commands = append(commands, event.CommandName)
 				if event.CommandName == "update" {
 					update := event.Command.Lookup("updates").Array().Index(0).Value().Document()
-					assert.Equal(mt, "sub-1", update.Lookup("q").Document().Lookup("subscriptionId").StringValue())
+					query := update.Lookup("q").Document()
+					assert.Equal(mt, "sub-1", query.Lookup("subscriptionId").StringValue())
+					assert.Equal(mt, oldValidity, query.Lookup("validityTime").Document().Lookup("$eq").StringValue())
 					set := update.Lookup("u").Document().Lookup("$set").Document()
 					assert.Equal(mt, newValidity, set.Lookup("validityTime").StringValue())
 					fields, err := set.Elements()
@@ -189,7 +226,7 @@ func TestSubscriptionDatabaseResults(t *testing.T) {
 			}
 			require.Equal(mt, tc.wantCommands, commands)
 			require.Equal(mt, tc.wantStatus, recorder.Code, recorder.Body.String())
-			if tc.wantCause != "" {
+			if tc.wantStatus != http.StatusNoContent {
 				assert.Equal(mt, "application/problem+json", recorder.Header().Get("Content-Type"))
 				var problemDetails models.ProblemDetails
 				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &problemDetails))
