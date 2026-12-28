@@ -6,7 +6,9 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -99,6 +101,24 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 		}
 	}
 
+	var ueIPv6Prefix netip.Prefix
+	if queryParameters.Get("target-nf-type") == "BSF" && queryParameters.Has("ue-ipv6-prefix") {
+		var err error
+		ueIPv6Prefix, err = nrf_context.ParseIPv6Prefix(queryParameters.Get("ue-ipv6-prefix"))
+		if err != nil {
+			util.GinProblemJson(c, &models.ProblemDetails{
+				Title:  "Invalid Parameter",
+				Status: http.StatusBadRequest,
+				Cause:  "OPTIONAL_QUERY_PARAM_INCORRECT",
+				Detail: err.Error(),
+				InvalidParams: []models.InvalidParam{
+					{Param: "query: ue-ipv6-prefix"},
+				},
+			})
+			return
+		}
+	}
+
 	// Build Query Filter
 	filter, err := buildFilter(queryParameters)
 	if err != nil {
@@ -141,6 +161,14 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 		return
 	}
 
+	if ueIPv6Prefix.IsValid() {
+		start := ueIPv6Prefix.Addr()
+		end := nrf_context.IPv6PrefixLastAddr(ueIPv6Prefix)
+		nfProfilesStruct = slices.DeleteFunc(nfProfilesStruct, func(profile models.Nrf_NFDisc_NFProfile) bool {
+			return !bsfServesIPv6Prefix(profile.BsfInfo, start, end)
+		})
+	}
+
 	// handle ipv4 & ipv6
 	if queryParameters["target-nf-type"][0] == "BSF" {
 		for i := range nfProfilesStruct {
@@ -160,15 +188,11 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 				}
 			}
 
-			if nfProfile.BsfInfo != nil && nfProfile.BsfInfo.Ipv6PrefixRanges != nil {
-				for prefixRange := range nfProfile.BsfInfo.Ipv6PrefixRanges {
-					ipv6IntStart := new(big.Int)
-					ipv6IntStart.SetString(nfProfile.BsfInfo.Ipv6PrefixRanges[prefixRange].Start, 10)
-					nfProfile.BsfInfo.Ipv6PrefixRanges[prefixRange].Start = nrf_context.Ipv6IntToIpv6String(ipv6IntStart)
-
-					ipv6IntEnd := new(big.Int)
-					ipv6IntEnd.SetString(nfProfile.BsfInfo.Ipv6PrefixRanges[prefixRange].End, 10)
-					nfProfile.BsfInfo.Ipv6PrefixRanges[prefixRange].End = nrf_context.Ipv6IntToIpv6String(ipv6IntEnd)
+			if nfProfile.BsfInfo != nil {
+				for i := range nfProfile.BsfInfo.Ipv6PrefixRanges {
+					prefixRange := &nfProfile.BsfInfo.Ipv6PrefixRanges[i]
+					prefixRange.Start = storedIPv6Prefix(prefixRange.Start)
+					prefixRange.End = storedIPv6Prefix(prefixRange.End)
 				}
 			}
 		}
@@ -181,7 +205,37 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 		ValidityPeriod: int32(validityPeriod),
 		NfInstances:    nfProfilesStruct,
 	}
+	if ueIPv6Prefix.IsValid() && len(nfProfilesStruct) == 0 {
+		// The generated model omits empty slices, but NFDiscover requires an empty array on no match.
+		c.JSON(http.StatusOK, gin.H{"validityPeriod": searchResult.ValidityPeriod, "nfInstances": []any{}})
+		return
+	}
 	c.JSON(http.StatusOK, searchResult)
+}
+
+// storedIPv6Prefix converts legacy decimal endpoints to single-address prefixes.
+func storedIPv6Prefix(value string) string {
+	if number, ok := new(big.Int).SetString(value, 10); ok {
+		if address := nrf_context.Ipv6IntToIpv6String(number); address != "" {
+			return address + "/128"
+		}
+	}
+	return value
+}
+
+func bsfServesIPv6Prefix(info *models.Nrf_NFMgmt_BsfInfo, start, end netip.Addr) bool {
+	if info == nil || info.Ipv6PrefixRanges == nil {
+		return true
+	}
+	for _, prefixRange := range info.Ipv6PrefixRanges {
+		rangeStart, startErr := nrf_context.ParseIPv6Prefix(storedIPv6Prefix(prefixRange.Start))
+		rangeEnd, endErr := nrf_context.ParseIPv6Prefix(storedIPv6Prefix(prefixRange.End))
+		if startErr == nil && endErr == nil &&
+			rangeStart.Addr().Compare(start) <= 0 && nrf_context.IPv6PrefixLastAddr(rangeEnd).Compare(end) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func buildFilter(queryParameters url.Values) (bson.M, error) {
@@ -747,34 +801,7 @@ func buildFilter(queryParameters url.Values) (bson.M, error) {
 		}
 	}
 
-	// [Query-21] ue-ipv6-prefix
-	if queryParameters["ue-ipv6-prefix"] != nil {
-		if targetNfType == "BSF" {
-			ueIpv6Prefix := queryParameters["ue-ipv6-prefix"][0]
-			ueIpv6PrefixNumber := nrf_context.Ipv6ToInt(ueIpv6Prefix)
-			filter["$and"] = append(filter["$and"].([]bson.M), bson.M{
-				"$or": []bson.M{
-					{
-						"bsfInfo.ipv6PrefixRanges": bson.M{
-							"$elemMatch": bson.M{
-								"start": bson.M{
-									"$lte": ueIpv6PrefixNumber.String(),
-								},
-								"end": bson.M{
-									"$gte": ueIpv6PrefixNumber.String(),
-								},
-							},
-						},
-					},
-					{
-						"bsfInfo.ipv6PrefixRanges": bson.M{
-							"$exists": false,
-						},
-					},
-				},
-			})
-		}
-	}
+	// [Query-21] ue-ipv6-prefix is matched after decoding the BSF profiles.
 
 	// [Query-22] pgw-ind
 	if queryParameters["pgw-ind"] != nil {

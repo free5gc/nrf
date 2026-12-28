@@ -4,10 +4,29 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+// ParseIPv6Prefix parses the IPv6 CIDR used by the NRF discovery and management APIs.
+func ParseIPv6Prefix(value string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil || !prefix.Addr().Is6() || strings.Contains(value, ".") {
+		return netip.Prefix{}, fmt.Errorf("invalid IPv6 prefix %q", value)
+	}
+	return prefix.Masked(), nil
+}
+
+// IPv6PrefixLastAddr returns the inclusive upper bound of an IPv6 prefix.
+func IPv6PrefixLastAddr(prefix netip.Prefix) netip.Addr {
+	address := prefix.Masked().Addr().As16()
+	for i, hostBits := len(address)-1, 128-prefix.Bits(); hostBits > 0; i, hostBits = i-1, hostBits-8 {
+		address[i] |= byte(1<<min(hostBits, 8) - 1)
+	}
+	return netip.AddrFrom16(address)
+}
 
 // Ipv6ToInt - Convert Ipv6 string to *bigInt
 func Ipv6ToInt(ipv6 string) *big.Int {
