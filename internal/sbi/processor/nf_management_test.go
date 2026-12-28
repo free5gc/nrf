@@ -1,18 +1,244 @@
 package processor
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 
+	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/util/mongoapi"
 )
+
+func TestSubscriptionDatabaseResults(t *testing.T) {
+	savedClient, savedConfig := mongoapi.Client, factory.NrfConfig
+	t.Cleanup(func() {
+		mongoapi.Client, factory.NrfConfig = savedClient, savedConfig
+	})
+	// Initialize the database name, then use the driver's mock for every operation.
+	mongoapi.Client = nil
+	require.NoError(t, mongoapi.SetMongoDB("nrf_subscription_test", "mongodb://127.0.0.1:1"))
+	require.NoError(t, mongoapi.Client.Disconnect(context.Background()))
+	factory.NrfConfig = &factory.Config{Configuration: &factory.Configuration{MongoDBName: "nrf_subscription_test"}}
+
+	const newValidity = "2027-01-01T00:00:00Z"
+	const oldValidity = "2026-12-31T00:00:00Z"
+	const validPatch = `[{"op":"replace","path":"/validityTime","value":"` + newValidity + `"}]`
+	original := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch,
+		bson.D{
+			{Key: "subscriptionId", Value: "sub-1"},
+			{Key: "nfStatusNotificationUri", Value: "http://nf.example/callback"},
+			{Key: "validityTime", Value: oldValidity},
+			{Key: "validitytime", Value: "2027-12-31T00:00:00Z"}, // Unknown, case-sensitive JSON member.
+		})
+	missing := mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch)
+	writeFailure := mtest.CreateWriteErrorsResponse(mtest.WriteError{
+		Index: 0, Code: 121, Message: "injected database write failure",
+	})
+	readFailure := mtest.CreateCommandErrorResponse(mtest.CommandError{
+		Code: 1, Message: "injected database read failure",
+	})
+	success := mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}, bson.E{Key: "nModified", Value: 1})
+	noMatch := mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})
+
+	// TS 29.510 V17.13.0 5.2.2.5.6 and 5.2.2.7.2; TS 29.500 V17.15.0 5.2.7.2.
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	for _, tc := range []struct {
+		name         string
+		patch        string // Empty for DELETE.
+		responses    []bson.D
+		wantStatus   int
+		wantCause    string
+		wantCommands []string
+	}{
+		{
+			"PATCH malformed JSON", `not json`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH empty operations", `[]`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH forbidden field", `[{"op":"replace","path":"/subscriptionId","value":"other"}]`,
+			[]bson.D{original},
+			http.StatusForbidden, "MODIFICATION_NOT_ALLOWED",
+			[]string{"find"},
+		},
+		{
+			"PATCH invalid date-time", `[{"op":"replace","path":"/validityTime","value":42}]`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH cannot apply replace", validPatch,
+			[]bson.D{mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions", mtest.FirstBatch,
+				bson.D{{Key: "subscriptionId", Value: "sub-1"}})},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH requires replace", `[{"op":"test","path":"/subscriptionId","value":"sub-1"}]`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH failed test prevents write",
+			validPatch[:len(validPatch)-1] + `,{"op":"test","path":"/subscriptionId","value":"other"}]`,
+			[]bson.D{original},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH test missing value",
+			`[{"op":"test","path":"/reqNfInstanceId"},` + validPatch[1:],
+			[]bson.D{original, success},
+			http.StatusBadRequest, "INVALID_MSG_FORMAT",
+			[]string{"find"},
+		},
+		{
+			"PATCH move from protected field to unknown attribute",
+			`[{"op":"move","from":"/nfStatusNotificationUri","path":"/unknown"},` + validPatch[1:],
+			[]bson.D{original, success},
+			http.StatusForbidden, "MODIFICATION_NOT_ALLOWED",
+			[]string{"find"},
+		},
+		{
+			"PATCH missing subscription", validPatch,
+			[]bson.D{missing},
+			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND",
+			[]string{"find"},
+		},
+		{
+			"PATCH read failure", validPatch,
+			[]bson.D{readFailure},
+			http.StatusInternalServerError, "SYSTEM_FAILURE",
+			[]string{"find"},
+		},
+		{
+			"PATCH write failure", validPatch,
+			[]bson.D{original, writeFailure},
+			http.StatusInternalServerError, "SYSTEM_FAILURE",
+			[]string{"find", "update"},
+		},
+		{
+			"PATCH deleted before write", validPatch,
+			[]bson.D{original, noMatch, missing},
+			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND",
+			[]string{"find", "update", "find"},
+		},
+		{
+			"PATCH changed before write", validPatch,
+			[]bson.D{original, noMatch, mtest.CreateCursorResponse(0, "nrf_subscription_test.Subscriptions",
+				mtest.FirstBatch, bson.D{{Key: "subscriptionId", Value: "sub-1"}, {Key: "validityTime", Value: newValidity}})},
+			http.StatusConflict, "",
+			[]string{"find", "update", "find"},
+		},
+		{
+			"PATCH conflict lookup failure", validPatch,
+			[]bson.D{original, noMatch, readFailure},
+			http.StatusInternalServerError, "SYSTEM_FAILURE",
+			[]string{"find", "update", "find"},
+		},
+		{
+			"PATCH accepted validity time", validPatch,
+			[]bson.D{original, success},
+			http.StatusNoContent, "",
+			[]string{"find", "update"},
+		},
+		{
+			"PATCH ignores unknown attribute", `[{"op":"replace","path":"/unknown","value":1},` + validPatch[1:],
+			[]bson.D{original, success},
+			http.StatusNoContent, "",
+			[]string{"find", "update"},
+		},
+		{
+			"DELETE write failure", "",
+			[]bson.D{writeFailure},
+			http.StatusInternalServerError, "SYSTEM_FAILURE",
+			[]string{"delete"},
+		},
+		{
+			"DELETE success", "",
+			[]bson.D{success},
+			http.StatusNoContent, "",
+			[]string{"delete"},
+		},
+		{
+			"DELETE no match", "",
+			[]bson.D{noMatch},
+			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND",
+			[]string{"delete"},
+		},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(tc.responses...)
+			method := http.MethodDelete
+			if tc.patch != "" {
+				method = http.MethodPatch
+			}
+			router := gin.New()
+			router.Handle(method, "/subscriptions/:subscriptionID", func(c *gin.Context) {
+				p := &Processor{}
+				if method == http.MethodPatch {
+					p.HandleUpdateSubscriptionRequest(c, c.Param("subscriptionID"), []byte(tc.patch))
+				} else {
+					p.HandleRemoveSubscriptionRequest(c, c.Param("subscriptionID"))
+				}
+			})
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(context.Background(), method, "/subscriptions/sub-1", nil)
+			router.ServeHTTP(recorder, request)
+
+			var commands []string
+			for _, event := range mt.GetAllStartedEvents() {
+				commands = append(commands, event.CommandName)
+				if event.CommandName == "update" {
+					update := event.Command.Lookup("updates").Array().Index(0).Value().Document()
+					query := update.Lookup("q").Document()
+					assert.Equal(mt, "sub-1", query.Lookup("subscriptionId").StringValue())
+					assert.Equal(mt, oldValidity, query.Lookup("validityTime").Document().Lookup("$eq").StringValue())
+					set := update.Lookup("u").Document().Lookup("$set").Document()
+					assert.Equal(mt, newValidity, set.Lookup("validityTime").StringValue())
+					fields, err := set.Elements()
+					require.NoError(mt, err)
+					assert.Len(mt, fields, 1)
+				}
+			}
+			require.Equal(mt, tc.wantCommands, commands)
+			require.Equal(mt, tc.wantStatus, recorder.Code, recorder.Body.String())
+			if tc.wantStatus != http.StatusNoContent {
+				assert.Equal(mt, "application/problem+json", recorder.Header().Get("Content-Type"))
+				var problemDetails models.ProblemDetails
+				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &problemDetails))
+				assert.EqualValues(mt, tc.wantStatus, problemDetails.Status)
+				assert.Equal(mt, tc.wantCause, problemDetails.Cause)
+				assert.NotEmpty(mt, problemDetails.Detail)
+			} else {
+				assert.Empty(mt, recorder.Body.String())
+			}
+		})
+	}
+}
 
 func TestValidateNfProfilePatch(t *testing.T) {
 	tests := []struct {
