@@ -436,6 +436,7 @@ type NotificationTarget struct {
 	Uri                string
 	TargetNf           models.Nrf_NFMgmt_NFType
 	TargetNfInstanceID string
+	ReqNotifEvents     []models.Nrf_NFMgmt_NotificationEventType
 }
 
 func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
@@ -454,12 +455,15 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
 			Uri:                subscr.NfStatusNotificationUri,
 			TargetNf:           subscr.ReqNfType,
 			TargetNfInstanceID: subscr.ReqNfInstanceId,
+			ReqNotifEvents:     subscr.ReqNotifEvents,
 		})
 	}
 }
 
 func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
-	var filters []bson.M
+	// TS 29.510 Table 6.1.6.2.16-1: omitting subscrCond selects all NFs.
+	// MongoDB equality to null matches both missing and null fields.
+	filters := []bson.M{{"subscrCond": nil}}
 
 	// nfTypeCond
 	nfTypeCond := bson.M{
