@@ -82,10 +82,12 @@ func TestNFDeregisterSingleSource(t *testing.T) {
 			name: "success",
 			responses: []bson.D{
 				profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
-				noSubscriberBatch(), noSubscriberBatch(),
+				noSubscriberBatch(), noSubscriberBatch(), noSubscriberBatch(),
 			},
-			status:   http.StatusNoContent,
-			commands: []string{"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+			status: http.StatusNoContent,
+			commands: []string{
+				"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions", "find:Subscriptions",
+			},
 		},
 		{
 			name: "already missing", responses: []bson.D{profileBatch()},
@@ -222,10 +224,12 @@ func TestNFRegisterSingleSource(t *testing.T) {
 			name: "success",
 			responses: []bson.D{
 				profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
-				noSubscriberBatch(), noSubscriberBatch(),
+				noSubscriberBatch(), noSubscriberBatch(), noSubscriberBatch(),
 			},
-			status:   http.StatusCreated,
-			commands: []string{"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+			status: http.StatusCreated,
+			commands: []string{
+				"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions", "find:Subscriptions",
+			},
 		},
 		{
 			name: "failed insert",
@@ -264,11 +268,11 @@ func TestNFSweepSingleSource(t *testing.T) {
 			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}, bson.E{Key: "nModified", Value: 0}),
 			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: testProfile(listTestID, "AMF", "SUSPENDED")}),
 			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: nil}),
-			profileBatch(), noSubscriberBatch(), noSubscriberBatch(),
+			profileBatch(), noSubscriberBatch(), noSubscriberBatch(), noSubscriberBatch(),
 		)
 		p := &Processor{}
 		p.DropStaleSuspendedNfProfiles(context.Background())
 		assertCollections(mt, "update:NfProfile", "findAndModify:NfProfile", "findAndModify:NfProfile",
-			"find:NfProfile", "find:Subscriptions", "find:Subscriptions")
+			"find:NfProfile", "find:Subscriptions", "find:Subscriptions", "find:Subscriptions")
 	})
 }

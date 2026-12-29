@@ -221,6 +221,12 @@ func (p *Processor) notifySubscribers(
 	}
 	nfInstanceUri := nrf_context.GetNfInstanceURI(nfProfile.NfInstanceId)
 	for _, target := range nrf_context.GetNotificationUri(nfProfile) {
+		if len(target.ReqNotifEvents) > 0 && !slices.Contains(target.ReqNotifEvents, event) {
+			continue
+		}
+		if nfProfile.AllowedNfTypes != nil && !slices.Contains(nfProfile.AllowedNfTypes, target.TargetNf) {
+			continue
+		}
 		if pd := p.Consumer().SendNFStatusNotify(
 			event, nfInstanceUri, target.Uri, payload); pd != nil {
 			logger.NfmLog.Errorf("Notify %s failed: %+v", target.Uri, pd)
