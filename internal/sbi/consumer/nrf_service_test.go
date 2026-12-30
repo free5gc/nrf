@@ -63,7 +63,8 @@ func TestSendNFStatusNotifyWithoutOAuthToken(t *testing.T) {
 				service := &nnrfService{nfMngmntClients: map[string]*NFMgmt.APIClient{
 					url: NFMgmt.NewAPIClient(configuration),
 				}}
-				pd := service.SendNFStatusNotify(event, nfURI, url, profile)
+				target := nrf_context.NotificationTarget{Uri: url, SubscriptionID: "sub1"}
+				pd := service.SendNFStatusNotify(event, nfURI, target, profile)
 				if status == http.StatusNoContent {
 					require.Nil(t, pd)
 				} else {
@@ -75,6 +76,8 @@ func TestSendNFStatusNotifyWithoutOAuthToken(t *testing.T) {
 					assert.Equal(t, event, data.Event)
 					assert.Equal(t, nfURI, data.NfInstanceUri)
 					assert.Equal(t, profile, data.NfProfile)
+					require.NotNil(t, data.SubscriptionContext)
+					assert.Equal(t, target.SubscriptionID, data.SubscriptionContext.SubscriptionId)
 				default:
 					t.Fatal("notification did not reach the receiver")
 				}

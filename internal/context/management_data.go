@@ -434,6 +434,7 @@ func GetNfInstanceURI(nfInstID string) string {
 
 type NotificationTarget struct {
 	Uri                string
+	SubscriptionID     string
 	TargetNf           models.Nrf_NFMgmt_NFType
 	TargetNfInstanceID string
 }
@@ -452,6 +453,7 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
 	for _, subscr := range filterNfTypeResults {
 		*uriList = append(*uriList, NotificationTarget{
 			Uri:                subscr.NfStatusNotificationUri,
+			SubscriptionID:     subscr.SubscriptionId,
 			TargetNf:           subscr.ReqNfType,
 			TargetNfInstanceID: subscr.ReqNfInstanceId,
 		})

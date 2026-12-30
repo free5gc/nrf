@@ -2,17 +2,22 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 
 	"github.com/gin-gonic/gin"
+	"github.com/h2non/gock"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/sbi/consumer"
 	"github.com/free5gc/nrf/pkg/factory"
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/mongoapi"
 )
@@ -270,5 +275,86 @@ func TestNFSweepSingleSource(t *testing.T) {
 		p.DropStaleSuspendedNfProfiles(context.Background())
 		assertCollections(mt, "update:NfProfile", "findAndModify:NfProfile", "findAndModify:NfProfile",
 			"find:NfProfile", "find:Subscriptions", "find:Subscriptions")
+	})
+}
+
+type notificationApp struct {
+	ProcessorNrf
+	client *consumer.Consumer
+}
+
+func (a notificationApp) Consumer() *consumer.Consumer {
+	return a.client
+}
+
+func TestSweepNotificationBeforeReregistration(t *testing.T) {
+	mt := setupSingleSourceMock(t)
+	mt.Run("in-flight deregistration", func(mt *mtest.T) {
+		mongoapi.Client = mt.Client
+		client, err := consumer.NewConsumer(nil)
+		require.NoError(mt, err)
+		p := &Processor{ProcessorNrf: notificationApp{client: client}}
+
+		factory.NrfConfig.Configuration.DefaultPlmnId = models.PlmnId{Mcc: "208", Mnc: "93"}
+		const base = "http://subscriber.test"
+		subs := mtest.CreateCursorResponse(0, listTestDB+".Subscriptions", mtest.FirstBatch, bson.D{
+			{Key: "subscriptionId", Value: "observer"},
+			{Key: "nfStatusNotificationUri", Value: base + "/observer"},
+			{Key: "subscrCond", Value: bson.M{"nfType": "UDR"}},
+			{Key: "reqNfType", Value: "SMF"},
+		})
+		dropped := append(testProfile(listTestID, "UDR", "SUSPENDED"),
+			bson.E{Key: "ipv4Addresses", Value: bson.A{"127.0.0.12"}},
+			bson.E{Key: "suspendedAt", Value: "1999-01-01T00:00:00Z"})
+		mt.AddMockResponses(
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}, bson.E{Key: "nModified", Value: 0}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: dropped}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: nil}),
+			profileBatch(), subs, noSubscriberBatch(),
+			profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), subs, noSubscriberBatch(),
+		)
+
+		synctest.Test(mt.T, func(t *testing.T) {
+			openapi.InterceptInnerHttp2Client(t, false)
+			defer gock.Off()
+			release := make(chan struct{})
+			var received []models.Nrf_NFMgmt_NotificationData
+			gock.New(base).Post("/observer").Times(2).Reply(http.StatusNoContent).Map(func(r *http.Response) *http.Response {
+				var data models.Nrf_NFMgmt_NotificationData
+				if err := json.NewDecoder(r.Request.Body).Decode(&data); err != nil {
+					t.Error(err)
+				}
+				if data.Event == models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED {
+					<-release
+				}
+				received = append(received, data)
+				return r
+			})
+
+			go p.DropStaleSuspendedNfProfiles(context.Background())
+			synctest.Wait() // The sweep passed the existence check and is waiting for the subscriber.
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			go p.HandleNFRegisterRequest(c, &models.Nrf_NFMgmt_NFProfile{
+				NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_UDR,
+				NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED, Ipv4Addresses: []string{"127.0.0.13"},
+			})
+			synctest.Wait()
+			close(release)
+			synctest.Wait()
+
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+			require.Len(t, received, 2)
+			require.Equal(t, models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED, received[0].Event)
+			require.Nil(t, received[0].NfProfile)
+			require.Equal(t, models.Nrf_NFMgmt_NotificationEventType_REGISTERED, received[1].Event)
+			require.NotNil(t, received[1].NfProfile)
+			require.Equal(t, []string{"127.0.0.13"}, received[1].NfProfile.Ipv4Addresses)
+			for _, data := range received {
+				require.Equal(t, listTestURI+"/"+listTestID, data.NfInstanceUri)
+				require.NotNil(t, data.SubscriptionContext)
+				require.Equal(t, "observer", data.SubscriptionContext.SubscriptionId)
+			}
+		})
 	})
 }
