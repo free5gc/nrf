@@ -1,21 +1,19 @@
 package context
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 
-	"go.mongodb.org/mongo-driver/bson"
-
+	"github.com/free5gc/nrf/internal/db"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
-	"github.com/free5gc/util/mongoapi"
 )
 
 const (
@@ -438,8 +436,10 @@ type NotificationTarget struct {
 	TargetNfInstanceID string
 }
 
-func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
-	filterNfTypeResultsRaw, err := mongoapi.RestfulAPIGetMany("Subscriptions", filter)
+func setUriListByFilter(
+	ctx context.Context, d db.NrfDbOperation, filter db.SubscriptionMatch, uriList *[]NotificationTarget,
+) {
+	filterNfTypeResultsRaw, err := d.ListSubscriptionsByFilter(ctx, filter)
 	if err != nil {
 		logger.NfmLog.Errorf("setUriListByFilter err: %+v", err)
 	}
@@ -458,150 +458,52 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget) {
 	}
 }
 
-func getNotificationFilters(nfProfile *models.Nrf_NFMgmt_NFProfile) []bson.M {
-	var filters []bson.M
-
-	// nfTypeCond
-	nfTypeCond := bson.M{
-		"subscrCond.nfType": nfProfile.NfType,
+func getNotificationMatches(profile *models.Nrf_NFMgmt_NFProfile) []db.SubscriptionMatch {
+	matches := []db.SubscriptionMatch{
+		{Kind: db.MatchNfType, NfType: profile.NfType},
+		{Kind: db.MatchNfInstanceID, NfInstanceID: profile.NfInstanceId},
 	}
-	filters = append(filters, nfTypeCond)
-
-	// NfInstanceIdCond
-	nfInstanceIDCond := bson.M{
-		"subscrCond.nfInstanceId": nfProfile.NfInstanceId,
-	}
-	filters = append(filters, nfInstanceIDCond)
-
-	// ServiceNameCond
-	if nfProfile.NfServices != nil {
-		var ServiceNameCond bson.M
-		var serviceNames bson.A
-		for _, nfService := range nfProfile.NfServices {
-			serviceNames = append(serviceNames, string(nfService.ServiceName))
+	if profile.NfServices != nil {
+		var names []models.Nrf_NFMgmt_ServiceName
+		for _, service := range profile.NfServices {
+			names = append(names, service.ServiceName)
 		}
-		ServiceNameCond = bson.M{
-			"subscrCond.serviceName": bson.M{
-				"$in": serviceNames,
+		matches = append(matches, db.SubscriptionMatch{Kind: db.MatchService, ServiceNames: names})
+	}
+	if profile.AmfInfo != nil {
+		matches = append(matches,
+			db.SubscriptionMatch{
+				Kind: db.MatchAmf, AmfSetID: profile.AmfInfo.AmfSetId, AmfRegionID: profile.AmfInfo.AmfRegionId,
 			},
-		}
-		filters = append(filters, ServiceNameCond)
+			db.SubscriptionMatch{Kind: db.MatchGuami, GuamiList: profile.AmfInfo.GuamiList})
 	}
-
-	// AmfCond
-	if nfProfile.AmfInfo != nil {
-		amfCond := bson.M{
-			"subscrCond.amfSetId":    nfProfile.AmfInfo.AmfSetId,
-			"subscrCond.amfRegionId": nfProfile.AmfInfo.AmfRegionId,
-		}
-		filters = append(filters, amfCond)
+	if profile.SNssais != nil {
+		matches = append(matches, db.SubscriptionMatch{
+			Kind: db.MatchNetworkSlice, Snssais: profile.SNssais, NsiList: profile.NsiList,
+		})
 	}
-
-	// GuamiListCond
-	if nfProfile.AmfInfo != nil {
-		var guamiListFilter bson.M
-		if nfProfile.AmfInfo.GuamiList != nil {
-			var guamiListBsonArray bson.A
-			for _, guami := range nfProfile.AmfInfo.GuamiList {
-				tmp, err := json.Marshal(guami)
-				if err != nil {
-					logger.NfmLog.Error(err)
-				}
-				guamiMarshal := bson.M{}
-				err = json.Unmarshal(tmp, &guamiMarshal)
-				if err != nil {
-					logger.NfmLog.Error(err)
-				}
-
-				guamiListBsonArray = append(guamiListBsonArray,
-					bson.M{"subscrCond.guamiList": bson.M{"$elemMatch": guamiMarshal}})
-			}
-			guamiListFilter = bson.M{
-				"$or": guamiListBsonArray,
-			}
-		}
-		filters = append(filters, guamiListFilter)
+	if profile.UdrInfo != nil {
+		matches = append(matches, db.SubscriptionMatch{
+			Kind: db.MatchNfGroup, NfType: profile.NfType, NfGroupID: profile.UdrInfo.GroupId,
+		})
+	} else if profile.UdmInfo != nil {
+		matches = append(matches, db.SubscriptionMatch{
+			Kind: db.MatchNfGroup, NfType: profile.NfType, NfGroupID: profile.UdmInfo.GroupId,
+		})
+	} else if profile.AusfInfo != nil {
+		matches = append(matches, db.SubscriptionMatch{
+			Kind: db.MatchNfGroup, NfType: profile.NfType, NfGroupID: profile.AusfInfo.GroupId,
+		})
 	}
-
-	// NetworkSliceCond
-	if nfProfile.SNssais != nil {
-		var networkSliceFilter bson.M
-		var snssaisBsonArray bson.A
-		for _, snssai := range nfProfile.SNssais {
-			tmp, err := json.Marshal(snssai)
-			if err != nil {
-				logger.NfmLog.Error(err)
-			}
-			snssaiMarshal := bson.M{}
-			err = json.Unmarshal(tmp, &snssaiMarshal)
-			if err != nil {
-				logger.NfmLog.Error(err)
-			}
-
-			snssaisBsonArray = append(snssaisBsonArray,
-				bson.M{"subscrCond.snssaiList": bson.M{"$elemMatch": snssaiMarshal}})
-		}
-
-		var nsiListBsonArray bson.A
-		if nfProfile.NsiList != nil {
-			for _, nsi := range nfProfile.NsiList {
-				nsiListBsonArray = append(nsiListBsonArray, nsi)
-			}
-		}
-
-		if nsiListBsonArray != nil {
-			networkSliceFilter = bson.M{
-				"$and": bson.A{
-					bson.M{
-						"subscrCond.nsiList": bson.M{
-							"$in": nsiListBsonArray,
-						},
-					},
-					bson.M{
-						"$or": snssaisBsonArray,
-					},
-				},
-			}
-		} else {
-			networkSliceFilter = bson.M{
-				"$and": bson.A{
-					bson.M{
-						"$or": snssaisBsonArray,
-					},
-				},
-			}
-		}
-		filters = append(filters, networkSliceFilter)
-	}
-
-	// NfGroupCond
-	if nfProfile.UdrInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.UdrInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
-	} else if nfProfile.UdmInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.UdmInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
-	} else if nfProfile.AusfInfo != nil {
-		nfGroupCond := bson.M{
-			"subscrCond.nfType":    nfProfile.NfType,
-			"subscrCond.nfGroupId": nfProfile.AusfInfo.GroupId,
-		}
-		filters = append(filters, nfGroupCond)
-	}
-
-	return filters
+	return matches
 }
 
-func GetNotificationUri(nfProfile *models.Nrf_NFMgmt_NFProfile) []NotificationTarget {
+func GetNotificationUri(
+	ctx context.Context, d db.NrfDbOperation, nfProfile *models.Nrf_NFMgmt_NFProfile,
+) []NotificationTarget {
 	var uriList []NotificationTarget
-	for _, filter := range getNotificationFilters(nfProfile) {
-		setUriListByFilter(filter, &uriList)
+	for _, filter := range getNotificationMatches(nfProfile) {
+		setUriListByFilter(ctx, d, filter, &uriList)
 	}
 	return uriList
 }

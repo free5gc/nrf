@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -12,9 +13,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"go.mongodb.org/mongo-driver/bson"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/db"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/nrf/internal/util"
 	"github.com/free5gc/nrf/pkg/factory"
@@ -22,7 +23,6 @@ import (
 	"github.com/free5gc/openapi/oauth"
 	"github.com/free5gc/util/mapstruct"
 	"github.com/free5gc/util/metrics/sbi"
-	"github.com/free5gc/util/mongoapi"
 )
 
 const accessTokenLifetime = 1000 * time.Second
@@ -36,7 +36,7 @@ func (p *Processor) HandleAccessTokenRequest(c *gin.Context, accessTokenReq mode
 	// Param of AccessTokenRsp
 	logger.AccTokenLog.Debugln("Handle AccessTokenRequest")
 
-	response, errResponse := p.AccessTokenProcedure(accessTokenReq, c.Request.TLS)
+	response, errResponse := p.AccessTokenProcedure(c.Request.Context(), accessTokenReq, c.Request.TLS)
 	if errResponse != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.Error)
 		c.JSON(http.StatusBadRequest, errResponse)
@@ -56,13 +56,14 @@ func (p *Processor) HandleAccessTokenRequest(c *gin.Context, accessTokenReq mode
 }
 
 func (p *Processor) AccessTokenProcedure(
+	ctx context.Context,
 	request models.Nrf_AccTok_AccessTokenReq, tlsState *tls.ConnectionState,
 ) (
 	*models.Nrf_AccTok_AccessTokenRsp, *models.Nrf_AccTok_AccessTokenErr,
 ) {
 	logger.AccTokenLog.Debugln("In AccessTokenProcedure")
 
-	errResponse := p.AccessTokenScopeCheck(request, tlsState)
+	errResponse := p.AccessTokenScopeCheck(ctx, request, tlsState)
 	if errResponse != nil {
 		logger.AccTokenLog.Errorf("AccessTokenScopeCheck error: %v", errResponse.Error)
 		return nil, errResponse
@@ -155,10 +156,10 @@ func isUUIDv4(value string) bool {
 }
 
 func (p *Processor) AccessTokenScopeCheck(
+	ctx context.Context,
 	req models.Nrf_AccTok_AccessTokenReq, tlsState *tls.ConnectionState,
 ) *models.Nrf_AccTok_AccessTokenErr {
 	// Check with nf profile
-	collName := nrf_context.NfProfileCollName
 	reqNfType := string(req.NfType)
 	reqTargetNfType := string(req.TargetNfType)
 	reqNfInstanceId := req.NfInstanceId
@@ -178,10 +179,12 @@ func (p *Processor) AccessTokenScopeCheck(
 	}
 
 	logger.AccTokenLog.Debugf("reqNfInstanceId: %s", reqNfInstanceId)
-	filter := bson.M{"nfInstanceId": reqNfInstanceId}
-	consumerNfInfo, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	consumerNfInfo, err := p.Db().GetNfProfile(ctx, reqNfInstanceId)
+	if errors.Is(err, db.ErrNotFound) {
+		err = nil
+	}
 	if err != nil {
-		logger.AccTokenLog.Errorln("mongoapi RestfulAPIGetOne error: " + err.Error())
+		logger.AccTokenLog.Errorln("GetNfProfile error: " + err.Error())
 		return &models.Nrf_AccTok_AccessTokenErr{
 			Error: "invalid_client",
 		}
@@ -302,14 +305,17 @@ func (p *Processor) AccessTokenScopeCheck(
 		return nil
 	}
 
+	var producerNfInfo db.Document
 	if req.TargetNfInstanceId != "" {
-		filter = bson.M{"nfInstanceId": req.TargetNfInstanceId}
+		producerNfInfo, err = p.Db().GetNfProfile(ctx, req.TargetNfInstanceId)
 	} else {
-		filter = bson.M{"nfType": reqTargetNfType}
+		producerNfInfo, err = p.Db().GetNfProfileByType(ctx, reqTargetNfType)
 	}
-	producerNfInfo, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	if errors.Is(err, db.ErrNotFound) {
+		err = nil
+	}
 	if err != nil {
-		logger.AccTokenLog.Errorln("mongoapi.RestfulApiGetOne error: " + err.Error())
+		logger.AccTokenLog.Errorln("Get producer profile error: " + err.Error())
 		return &models.Nrf_AccTok_AccessTokenErr{
 			Error: "invalid_client",
 		}

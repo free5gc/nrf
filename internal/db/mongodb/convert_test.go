@@ -1,12 +1,10 @@
-package util_test
+package mongodb
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
-
-	"github.com/free5gc/nrf/internal/util"
 )
 
 func TestSnssaisToBsonM(t *testing.T) {
@@ -52,7 +50,7 @@ func TestSnssaisToBsonM(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.Name, func(t *testing.T) {
-			output := util.SnssaisToBsonM(tc.snssais)
+			output := SnssaisToBsonM(tc.snssais)
 			require.Equal(t, tc.expectBsonM, output)
 		})
 	}
