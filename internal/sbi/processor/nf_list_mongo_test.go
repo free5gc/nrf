@@ -14,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	nrf_context "github.com/free5gc/nrf/internal/context"
+	"github.com/free5gc/nrf/internal/db/mongodb"
 	"github.com/free5gc/nrf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/mongoapi"
@@ -59,10 +60,11 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 		bson.M{"href": nrf_context.GetNfInstanceURI(listTestID)},
 	}}})
 	require.NoError(t, err)
-	p := &Processor{}
+
+	p := &Processor{ProcessorNrf: &dbTestApp{store: mongodb.WithClient(client, dbName)}}
 	checkList := func(nfType string, limit, total int, selfQuery string, ids ...string) {
 		t.Helper()
-		got, pd := p.GetNFInstancesProcedure(nfType, limit)
+		got, pd := p.GetNFInstancesProcedure(context.Background(), nfType, limit)
 		require.Nil(t, pd)
 		require.Equal(t, total, got.TotalItemCount)
 		if len(ids) == 0 {
@@ -81,6 +83,7 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	checkList("", 0, 0, "")
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
 		NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
 		NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,
@@ -91,7 +94,7 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	// A still-registered but suspended profile is part of NFListRetrieval.
 	dropDelay := time.Duration(factory.NrfConfig.GetHeartbeatDropDelay()+60) * time.Second
 	old := time.Now().UTC().Add(-dropDelay).Format(time.RFC3339)
-	_, err = nrf_context.NfProfileCollection().InsertOne(ctx, bson.M{
+	_, err = client.Database(dbName).Collection("NfProfile").InsertOne(ctx, bson.M{
 		"nfInstanceId": listTestOtherID, "nfType": "SMF", "nfStatus": "SUSPENDED",
 		nrf_context.SuspendedAtField: old, nrf_context.LastHeartBeatField: old,
 	})
@@ -103,9 +106,9 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	checkList("AMF", 1, 1, "?limit=1&nf-type=AMF", listTestID)
 	checkList("UPF", 1, 0, "")
 
-	require.Nil(t, p.NFDeregisterProcedure(listTestID))
+	require.Nil(t, p.NFDeregisterProcedure(ctx, listTestID))
 	checkList("", 0, 1, "", listTestOtherID)
-	require.EqualValues(t, http.StatusNotFound, p.NFDeregisterProcedure(listTestID).Status)
+	require.EqualValues(t, http.StatusNotFound, p.NFDeregisterProcedure(ctx, listTestID).Status)
 	p.DropStaleSuspendedNfProfiles(ctx)
 	checkList("", 0, 0, "")
 

@@ -13,7 +13,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
-	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/oauth2"
 
 	"github.com/free5gc/nrf/internal/logger"
@@ -21,7 +20,6 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
-	"github.com/free5gc/util/mongoapi"
 	"github.com/free5gc/util/serviceuri"
 )
 
@@ -39,21 +37,12 @@ type accessTokenClaims struct {
 	jwt.RegisteredClaims
 }
 
-const (
-	NfProfileCollName string = "NfProfile"
-)
-
 // Heart-beat bookkeeping fields the NRF stores in each NF profile document.
 const (
 	LastHeartBeatField = "lastHeartBeat"
 	SuspendedAtField   = "suspendedAt"
 	SuspendedFromField = "suspendedFrom"
 )
-
-// NfProfileCollection returns the NF profile collection, for the operations mongoapi does not wrap.
-func NfProfileCollection() *mongo.Collection {
-	return mongoapi.Client.Database(factory.NrfConfig.Configuration.MongoDBName).Collection(NfProfileCollName)
-}
 
 type NFContext interface {
 	AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error

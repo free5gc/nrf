@@ -108,6 +108,19 @@ func (s *Server) GetLocalIp() string {
 	return ""
 }
 
+// Finish NF changes and their notifications even if the caller disconnects
+// during a database commit (TS 29.510, clause 5.2.2.6.2).
+func nfManagementContext(c *gin.Context) {
+	if c.Request.Method == http.MethodGet {
+		c.Next()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 30*time.Second)
+	defer cancel()
+	c.Request = c.Request.WithContext(ctx)
+	c.Next()
+}
+
 func (s *Server) applyService() {
 	accesstokenRoutes := s.getAccesstokenRoutes()
 	accesstokenGroup := s.router.Group("") // accesstoken service didn't have api prefix
@@ -129,6 +142,7 @@ func (s *Server) applyService() {
 	// OAuth2 must exclude NfRegister
 	nfRegisterRoute := s.getNfRegisterRoute()
 	nfRegisterGroup := s.router.Group(factory.NrfNfmResUriPrefix)
+	nfRegisterGroup.Use(nfManagementContext)
 	applyRoutes(nfRegisterGroup, nfRegisterRoute)
 
 	managementRoutes := s.getNfManagementRoute()
@@ -138,6 +152,7 @@ func (s *Server) applyService() {
 	managementGroup.Use(func(c *gin.Context) {
 		managementAuthCheck.Check(c, s.Context())
 	})
+	managementGroup.Use(nfManagementContext)
 	applyRoutes(managementGroup, managementRoutes)
 }
 
