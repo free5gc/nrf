@@ -112,7 +112,7 @@ func TestNFDeregisterSingleSource(t *testing.T) {
 			mt.AddMockResponses(tc.responses...)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 			p.HandleNFDeregisterRequest(c, listTestID)
 			c.Writer.WriteHeaderNow()
 			require.Equal(mt, tc.status, rec.Code)
@@ -179,7 +179,7 @@ func TestNFListSingleSource(t *testing.T) {
 			mt.AddMockResponses(profileBatch(tc.records...))
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 			p.HandleGetNFInstancesRequest(c, tc.nfType, tc.limit)
 			require.Equal(mt, http.StatusOK, rec.Code)
 			require.Equal(mt, "application/3gppHal+json", rec.Header().Get("Content-Type"))
@@ -249,7 +249,7 @@ func TestNFRegisterSingleSource(t *testing.T) {
 			mt.AddMockResponses(tc.responses...)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 			p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
 				NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
 				NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,

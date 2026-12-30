@@ -83,7 +83,7 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	checkList("", 0, 0, "")
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	p.NFRegisterProcedure(c, &models.Nrf_NFMgmt_NFProfile{
 		NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
 		NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,
