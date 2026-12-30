@@ -20,6 +20,7 @@ import (
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
@@ -643,38 +644,63 @@ func nfListFailure(err error) *models.ProblemDetails {
 }
 
 func (p *Processor) NFDeregisterProcedure(nfInstanceID string) *models.ProblemDetails {
-	collName := nrf_context.NfProfileCollName
-	filter := bson.M{"nfInstanceId": nfInstanceID}
-
-	nfProfilesRaw, err := mongoapi.RestfulAPIGetMany(collName, filter)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	coll := nrf_context.NfProfileCollection()
+	cursor, err := coll.Find(ctx, bson.M{"nfInstanceId": nfInstanceID})
 	if err != nil {
 		return nfDeregisterFailure(err)
 	}
-	if len(nfProfilesRaw) == 0 {
-		logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)
+	// Keep the BSON field order, types and _id for the conditional delete.
+	var snapshots []bson.Raw
+	if err = cursor.All(ctx, &snapshots); err != nil {
+		return nfDeregisterFailure(err)
+	}
+	return p.deregisterSnapshots(ctx, coll, nfInstanceID, snapshots)
+}
+
+func (p *Processor) deregisterSnapshots(ctx context.Context, coll *mongo.Collection,
+	nfInstanceID string, snapshots []bson.Raw,
+) *models.ProblemDetails {
+	if len(snapshots) == 0 {
 		return nfProfileNotFound(nfInstanceID)
 	}
 
-	// Decode before deletion so a malformed stored profile cannot silently skip
-	// certificate cleanup and deregistration notifications.
+	// Decode before deletion so malformed profiles cannot silently skip cleanup.
+	nfProfilesRaw := make([]map[string]interface{}, len(snapshots))
+	for i, doc := range snapshots {
+		if err := bson.Unmarshal(doc, &nfProfilesRaw[i]); err != nil {
+			return nfDeregisterFailure(err)
+		}
+	}
 	var nfProfiles []models.Nrf_NFMgmt_NFProfile
-	if err = timedecode.Decode(nfProfilesRaw, &nfProfiles); err != nil {
+	if err := timedecode.Decode(nfProfilesRaw, &nfProfiles); err != nil {
 		return nfDeregisterFailure(err)
 	}
 	if len(nfProfiles) == 0 {
 		return nfDeregisterFailure(fmt.Errorf("stored NF profile could not be decoded"))
 	}
 
-	// Deleting NfProfile is the only database mutation required for deregistration.
-	// Keep DeleteMany's handling of legacy duplicate records and check the actual
-	// deletion result so a concurrent DELETE that loses the race returns 404.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	result, err := nrf_context.NfProfileCollection().DeleteMany(ctx, filter)
+	// Match each legacy duplicate only while its complete document is unchanged.
+	// $literal keeps profile values (including strings starting with $) as data.
+	filter := bson.M{"nfInstanceId": nfInstanceID}
+	result, err := coll.DeleteMany(ctx, bson.M{
+		"nfInstanceId": nfInstanceID,
+		"$expr":        bson.M{"$in": bson.A{"$$ROOT", bson.M{"$literal": snapshots}}},
+	})
 	if err != nil {
 		return nfDeregisterFailure(err)
 	}
-	if result.DeletedCount == 0 {
+
+	// A concurrent registration can also arrive after the delete. Never clean
+	// up a surviving registration or report it as missing (TS 29.510 §5.2.2.4.2).
+	err = coll.FindOne(ctx, filter).Err()
+	switch {
+	case err == nil:
+		return nfDeregisterFailure(errors.New("NF profile changed during deregistration"))
+	case !errors.Is(err, mongo.ErrNoDocuments):
+		return nfDeregisterFailure(err)
+	case result.DeletedCount == 0:
 		return nfProfileNotFound(nfInstanceID)
 	}
 
@@ -868,9 +894,13 @@ func withoutBookkeeping(profile map[string]interface{}) map[string]interface{} {
 	return exposed
 }
 
-// bookkeepingFields are the sweep's own fields, stored beside the profile and never shown to NFs.
+// A fresh value on every PUT distinguishes identical registrations within one heartbeat second.
+const registrationRevision = "registrationRevision"
+
+// bookkeepingFields are internal to the NRF and never shown to NFs.
 var bookkeepingFields = []string{
 	nrf_context.LastHeartBeatField, nrf_context.SuspendedAtField, nrf_context.SuspendedFromField,
+	registrationRevision,
 }
 
 // nrfOwnedFields cannot be written by an NF. heartBeatTimer is among them because NFs reset
@@ -1091,17 +1121,21 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// set db info
-	collName := nrf_context.NfProfileCollName
 	nfInstanceId := nf.NfInstanceId
 	filter := bson.M{"nfInstanceId": nfInstanceId}
 
 	// The heart-beat window opens in the write that stores the status, so no sweep sees one
 	// without the other. putData stays the response body, without the bookkeeping field.
 	stored := maps.Clone(putData)
+	stored[registrationRevision] = primitive.NewObjectID().Hex()
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
-	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	// An existence check followed by a plain update can silently match nothing
+	// if DELETE wins between the two. Determine the PUT response from the write.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := nrf_context.NfProfileCollection().UpdateOne(ctx, filter,
+		bson.M{"$set": stored}, options.Update().SetUpsert(true))
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
@@ -1113,6 +1147,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		util.GinProblemJson(c, problemDetails)
 		return
 	}
+	existed := result.MatchedCount != 0
 	// $set keeps the suspension bookkeeping of a profile stored before this PUT.
 	if existed {
 		action := suspensionClear

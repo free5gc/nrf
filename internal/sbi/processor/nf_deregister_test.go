@@ -81,11 +81,13 @@ func TestNFDeregisterSingleSource(t *testing.T) {
 		{
 			name: "success",
 			responses: []bson.D{
-				profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+				profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), profileBatch(),
 				noSubscriberBatch(), noSubscriberBatch(),
 			},
-			status:   http.StatusNoContent,
-			commands: []string{"find:NfProfile", "delete:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+			status: http.StatusNoContent,
+			commands: []string{
+				"find:NfProfile", "delete:NfProfile", "find:NfProfile", "find:Subscriptions", "find:Subscriptions",
+			},
 		},
 		{
 			name: "already missing", responses: []bson.D{profileBatch()},
@@ -93,8 +95,21 @@ func TestNFDeregisterSingleSource(t *testing.T) {
 		},
 		{
 			name:      "concurrent delete",
-			responses: []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0})},
-			status:    http.StatusNotFound, commands: []string{"find:NfProfile", "delete:NfProfile"},
+			responses: []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}), profileBatch()},
+			status:    http.StatusNotFound,
+			commands:  []string{"find:NfProfile", "delete:NfProfile", "find:NfProfile"},
+		},
+		{
+			name:      "re-registration before delete skips notification",
+			responses: []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}), profile},
+			status:    http.StatusInternalServerError,
+			commands:  []string{"find:NfProfile", "delete:NfProfile", "find:NfProfile"},
+		},
+		{
+			name:      "re-registration after delete skips notification",
+			responses: []bson.D{profile, mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}), profile},
+			status:    http.StatusInternalServerError,
+			commands:  []string{"find:NfProfile", "delete:NfProfile", "find:NfProfile"},
 		},
 		{
 			name: "lookup failure", responses: []bson.D{failure},
@@ -221,19 +236,21 @@ func TestNFRegisterSingleSource(t *testing.T) {
 		{
 			name: "success",
 			responses: []bson.D{
-				profileBatch(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+				mtest.CreateSuccessResponse(
+					bson.E{Key: "n", Value: 1},
+					bson.E{Key: "upserted", Value: bson.A{bson.M{"index": 0, "_id": listTestID}}},
+				),
 				noSubscriberBatch(), noSubscriberBatch(),
 			},
 			status:   http.StatusCreated,
-			commands: []string{"find:NfProfile", "insert:NfProfile", "find:Subscriptions", "find:Subscriptions"},
+			commands: []string{"update:NfProfile", "find:Subscriptions", "find:Subscriptions"},
 		},
 		{
-			name: "failed insert",
+			name: "failed upsert",
 			responses: []bson.D{
-				profileBatch(),
 				mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 2, Message: "injected database failure"}),
 			},
-			status: http.StatusInternalServerError, commands: []string{"find:NfProfile", "insert:NfProfile"},
+			status: http.StatusInternalServerError, commands: []string{"update:NfProfile"},
 		},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
