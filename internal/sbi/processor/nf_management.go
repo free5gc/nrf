@@ -1121,7 +1121,6 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		return
 	}
 	// set db info
-	collName := nrf_context.NfProfileCollName
 	nfInstanceId := nf.NfInstanceId
 	filter := bson.M{"nfInstanceId": nfInstanceId}
 
@@ -1131,8 +1130,12 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 	stored[registrationRevision] = primitive.NewObjectID().Hex()
 	stored[nrf_context.LastHeartBeatField] = time.Now().UTC().Format(time.RFC3339)
 
-	// Update NF Profile case
-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, stored)
+	// An existence check followed by a plain update can silently match nothing
+	// if DELETE wins between the two. Determine the PUT response from the write.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := nrf_context.NfProfileCollection().UpdateOne(ctx, filter,
+		bson.M{"$set": stored}, options.Update().SetUpsert(true))
 	if err != nil {
 		logger.NfmLog.Errorf("NFRegisterProcedure err: %+v", err)
 		problemDetails := &models.ProblemDetails{
@@ -1144,6 +1147,7 @@ func (p *Processor) NFRegisterProcedure(c *gin.Context, nfProfile *models.Nrf_NF
 		util.GinProblemJson(c, problemDetails)
 		return
 	}
+	existed := result.MatchedCount != 0
 	// $set keeps the suspension bookkeeping of a profile stored before this PUT.
 	if existed {
 		action := suspensionClear

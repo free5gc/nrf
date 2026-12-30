@@ -140,7 +140,17 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	checkList("AMF", 1, 1, "?limit=1&nf-type=AMF", listTestID)
 	checkList("UPF", 1, 0, "")
 
-	require.Nil(t, p.NFDeregisterProcedure(listTestID))
+	// An unchanged legacy duplicate has no revision. Both copies must go.
+	_, err = nrf_context.NfProfileCollection().InsertOne(ctx, bson.M{
+		"nfInstanceId": listTestID, "nfType": "AMF", "nfStatus": "REGISTERED",
+	})
+	require.NoError(t, err)
+	deleted := httptest.NewRecorder()
+	deleteCtx, _ := gin.CreateTestContext(deleted)
+	p.HandleNFDeregisterRequest(deleteCtx, listTestID)
+	deleteCtx.Writer.WriteHeaderNow()
+	require.Equal(t, http.StatusNoContent, deleted.Code)
+	require.Empty(t, deleted.Body.String())
 	checkList("", 0, 1, "", listTestOtherID)
 	require.EqualValues(t, http.StatusNotFound, p.NFDeregisterProcedure(listTestID).Status)
 	p.DropStaleSuspendedNfProfiles(ctx)
