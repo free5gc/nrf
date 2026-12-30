@@ -88,6 +88,43 @@ func TestNFListSingleSourceMongo(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	require.Equal(t, nrf_context.GetNfInstanceURI(listTestID), rec.Header().Get("Location"))
 
+	t.Run("stale deregistration", func(t *testing.T) {
+		coll := nrf_context.NfProfileCollection()
+		filter := bson.M{"nfInstanceId": listTestID}
+		before, readErr := coll.FindOne(ctx, filter).Raw()
+		require.NoError(t, readErr)
+
+		// Repeat the same PUT between the read and delete, without a timing dependency.
+		w := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(w)
+		p.NFRegisterProcedure(ginCtx, &models.Nrf_NFMgmt_NFProfile{
+			NfInstanceId: listTestID, NfType: models.Nrf_NFMgmt_NFType_AMF,
+			NfStatus: models.Nrf_NFMgmt_NFStatus_REGISTERED,
+		})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NotContains(t, w.Body.String(), registrationRevision)
+		after, readErr := coll.FindOne(ctx, filter).Raw()
+		require.NoError(t, readErr)
+		require.Equal(t, before.Lookup("_id"), after.Lookup("_id"))
+		require.NotEqual(t, before.Lookup(registrationRevision), after.Lookup(registrationRevision))
+		pd := p.deregisterSnapshots(ctx, coll, listTestID, []bson.Raw{before})
+		require.NotNil(t, pd)
+		require.EqualValues(t, http.StatusInternalServerError, pd.Status)
+		require.Equal(t, "SYSTEM_FAILURE", pd.Cause)
+
+		// A profile update without a new registration revision must also survive.
+		_, updateErr := coll.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"load": 42}})
+		require.NoError(t, updateErr)
+		require.NotNil(t, p.deregisterSnapshots(ctx, coll, listTestID, []bson.Raw{after}))
+		var current bson.M
+		require.NoError(t, coll.FindOne(ctx, filter).Decode(&current))
+		require.EqualValues(t, 42, current["load"])
+		require.Equal(t, "REGISTERED", current["nfStatus"])
+		require.NotContains(t, withoutBookkeeping(current), registrationRevision)
+		require.Error(t, validateNfProfilePatch([]byte(
+			`[{"op":"replace","path":"/registrationRevision","value":"changed"}]`)))
+	})
+
 	// A still-registered but suspended profile is part of NFListRetrieval.
 	dropDelay := time.Duration(factory.NrfConfig.GetHeartbeatDropDelay()+60) * time.Second
 	old := time.Now().UTC().Add(-dropDelay).Format(time.RFC3339)
