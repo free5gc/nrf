@@ -7,6 +7,7 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -102,8 +103,26 @@ type Info struct {
 }
 
 type DbConfig struct {
-	Type    string         `yaml:"type" valid:"required,in(mongodb)"`
-	Mongodb *MongodbConfig `yaml:"mongodb,omitempty" valid:"optional"`
+	Type       string            `yaml:"type" valid:"required,in(mongodb|postgresql)"`
+	Mongodb    *MongodbConfig    `yaml:"mongodb,omitempty" valid:"optional"`
+	Postgresql *PostgresqlConfig `yaml:"postgresql,omitempty" valid:"optional"`
+}
+
+// PostgresqlConfig uses a connection URL containing the database name and TLS settings.
+type PostgresqlConfig struct {
+	Url string `yaml:"url" valid:"required"`
+}
+
+func (c *PostgresqlConfig) Validate() error {
+	if c == nil {
+		return fmt.Errorf("db.postgresql is required for postgresql")
+	}
+	u, err := url.Parse(c.Url)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") ||
+		u.Hostname() == "" || u.Path == "" || u.Path == "/" {
+		return fmt.Errorf("db.postgresql.url must be a postgres:// or postgresql:// URL with a host and database")
+	}
+	return nil
 }
 
 type MongodbConfig struct {
@@ -680,7 +699,14 @@ func (c *Configuration) ResolveDbConfig() (*DbConfig, error) {
 	if cfg == nil {
 		cfg = &DbConfig{Type: "mongodb", Mongodb: &MongodbConfig{Name: c.MongoDBName, Url: c.MongoDBUrl}}
 	}
-	if cfg.Type != "mongodb" {
+	switch cfg.Type {
+	case "postgresql":
+		if err := cfg.Postgresql.Validate(); err != nil {
+			return nil, err
+		}
+		return cfg, nil
+	case "mongodb":
+	default:
 		return nil, fmt.Errorf("unsupported db type %q", cfg.Type)
 	}
 	if cfg.Mongodb == nil {

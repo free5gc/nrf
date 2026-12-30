@@ -2,13 +2,26 @@ name: Go
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/nrf-db-abstraction ]
   pull_request:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: nrf
+          POSTGRES_PASSWORD: nrf-test-only
+          POSTGRES_DB: nrf_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nrf -d nrf_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
       mongo:
         image: mongo:7
         ports:
@@ -20,6 +33,7 @@ jobs:
           --health-retries 10
     env:
       MONGODB_URL: mongodb://127.0.0.1:27017
+      POSTGRESQL_URL: postgres://nrf:nrf-test-only@127.0.0.1:5432/nrf_test?sslmode=disable
     strategy:
       matrix:
         go: ['1.26.2']

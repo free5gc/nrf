@@ -1,20 +1,15 @@
 # NRF database abstraction
 
+The PostgreSQL backend is now implemented behind the same interface. See
+[PostgreSQL setup, behavior and verification](postgresql.md). The phase-one
+description below documents the preserved MongoDB implementation.
+
 The first phase keeps MongoDB and the existing wire/document formats. Business
 code uses `internal/db.NrfDbOperation`; only `internal/db/mongodb` imports MongoDB
 packages. `NrfApp` owns the factory-created instance and passes it to Context
 helpers. The first-phase Mongo implementation still encapsulates mongoapi's
 process-wide client; independent clients and conversion of other CRUD to native
 operations belong to phase two.
-
-Development baseline: `daceecf54640580d18074479608b9058ca3fbc94`, on the independent
-`feat/nrf-db-abstraction` branch. The earlier implementation from `ddaae41` is
-preserved as snapshot commit `0f75e22` on `backup/nrf-db-abstraction-ddaae41`.
-The snapshot's test results do not validate this newer baseline.
-
-Local verification on this baseline: `go test -vet=all ./...` passes, including
-upstream identity, TLS, FQDN and heartbeat tests. The Mongo contract still requires
-`MONGODB_URL`; driver mock command tests do not replace a real MongoDB run.
 
 Existing native heartbeat operations in this baseline remain native and atomic;
 they are encapsulated in the Mongo implementation rather than downgraded to

@@ -30,6 +30,13 @@ linters:
               desc: use internal/db.NrfDbOperation
             - pkg: go.mongodb.org/mongo-driver
               desc: MongoDB drivers belong in internal/db/mongodb
+        postgresql-boundary:
+          files:
+            - "!**/internal/db/postgresql/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: github.com/jackc/pgx
+              desc: PostgreSQL drivers belong in internal/db/postgresql
     staticcheck:
       checks:
         - all

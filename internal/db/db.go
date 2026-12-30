@@ -2,7 +2,7 @@ package db
 
 import "errors"
 
-// Document is a schemaless record with the MongoDB _id removed.
+// Document is a schemaless record without backend-specific metadata.
 type Document = map[string]interface{}
 
 var (
@@ -12,4 +12,7 @@ var (
 
 type DbType string
 
-const DbTypeMongoDB DbType = "mongodb"
+const (
+	DbTypeMongoDB    DbType = "mongodb"
+	DbTypePostgreSQL DbType = "postgresql"
+)

@@ -147,6 +147,8 @@ func RunSuite(t *testing.T, impl db.NrfDbOperation) {
 	})
 
 	t.Run("heartbeat suspension lifecycle", func(t *testing.T) { runHeartbeatSuite(t, impl) })
+	t.Run("legacy heartbeat timer values", func(t *testing.T) { runHeartbeatTimerSuite(t, impl) })
+	t.Run("discovery conditions", func(t *testing.T) { runDiscoverySuite(t, impl) })
 
 	t.Run("Drop only clears NF profiles", func(t *testing.T) {
 		_, err := impl.PutNfProfile(ctx, "drop-profile", db.Document{"nfInstanceId": "drop-profile", "nfType": "AMF"})

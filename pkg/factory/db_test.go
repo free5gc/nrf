@@ -66,3 +66,41 @@ func TestDbConfigCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresqlConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, block string
+		bad         bool
+	}{
+		{"valid", "postgresql:\n    url: postgres://nrf:secret@localhost:5432/free5gc?sslmode=disable", false},
+		{"long scheme", "postgresql:\n    url: postgresql://localhost/free5gc", false},
+		{"missing block", "", true},
+		{"missing URL", "postgresql: {}", true},
+		{"wrong scheme", "postgresql:\n    url: mongodb://localhost/free5gc", true},
+		{"missing database", "postgresql:\n    url: postgres://localhost/", true},
+		{"missing host", "postgresql:\n    url: postgres:///free5gc", true},
+		{"malformed", "postgresql:\n    url: postgres://local%ZZ/free5gc", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Configuration
+			require.NoError(t, yaml.Unmarshal([]byte("MongoDBName: old\nMongoDBUrl: mongodb://localhost:27017\n"+
+				"db:\n  type: postgresql\n  "+tc.block+"\n"), &cfg))
+			resolved, err := cfg.ResolveDbConfig()
+			if tc.bad {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "postgresql", resolved.Type)
+			require.NotNil(t, resolved.Postgresql)
+			// Exercise full recursive config validation, not only resolution.
+			full := Config{Info: &Info{Version: "1.0.2"}, Logger: &Logger{Enable: true, Level: "info"}, Configuration: &cfg}
+			cfg.Sbi = &Sbi{Scheme: "http", BindingIPv4: "127.0.0.10"}
+			cfg.DefaultPlmnId = models.PlmnId{Mcc: "208", Mnc: "93"}
+			cfg.ServiceNameList = []string{"nnrf-nfm", "nnrf-disc"}
+			ok, err := full.Validate()
+			require.NoError(t, err)
+			require.True(t, ok)
+		})
+	}
+}

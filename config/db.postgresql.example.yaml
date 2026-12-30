@@ -1,0 +1,6 @@
+# Merge into the existing NRF configuration. Create the database first.
+configuration:
+  db:
+    type: postgresql
+    postgresql:
+      url: postgres://nrf:change-me@127.0.0.1:5432/free5gc?sslmode=disable
