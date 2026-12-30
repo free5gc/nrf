@@ -3,6 +3,8 @@ CREATE TABLE IF NOT EXISTS nrf_profiles (
     document jsonb NOT NULL CHECK (jsonb_typeof(document) = 'object'),
     revision bigint NOT NULL DEFAULT 0
 );
+-- Also migrate installations created before insertion order was recorded.
+ALTER TABLE nrf_profiles ADD COLUMN IF NOT EXISTS seq bigint GENERATED ALWAYS AS IDENTITY;
 CREATE TABLE IF NOT EXISTS nrf_subscriptions (
     id text PRIMARY KEY,
     document jsonb NOT NULL CHECK (jsonb_typeof(document) = 'object')

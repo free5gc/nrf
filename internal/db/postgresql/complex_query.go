@@ -84,14 +84,11 @@ func complexUnit(f *sqlFilter, atoms map[string]complexAtom) (string, error) {
 		}))
 	}
 	if atom, ok := atoms["target-plmn-list"]; ok {
-		var matches []string
-		for _, plmn := range legacyPlmns(atom.value) {
-			matches = append(matches, f.equal(root, "PlmnList", plmn))
-		}
+		matches := legacyPlmns(atom.value)
 		if len(matches) == 0 {
 			return unsupported()
 		}
-		p := or(matches...)
+		p := f.anyValue(root, "PlmnList", jsonList(f, matches))
 		if atom.negative {
 			p = "NOT " + p
 		}

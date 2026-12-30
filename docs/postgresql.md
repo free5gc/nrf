@@ -25,7 +25,7 @@ configuration. Missing or invalid PostgreSQL configuration fails without falling
 back to MongoDB. An absent `db` block retains the existing MongoDB fallback.
 
 Each instance owns an independent pgx pool. Startup connects and transactionally
-creates the three tables and indexes from the embedded `schema.sql`; it does
+creates both tables and indexes from the embedded `schema.sql`; it does
 not create the database. An advisory transaction lock serializes initialization
 within a schema. Connection/schema errors close the pool and fail startup.
 The URL's `search_path` can select a dedicated schema. Shutdown closes the pool
@@ -36,6 +36,11 @@ after NRF workers stop and preserves all stored records.
 - `nrf_profiles` and `nrf_subscriptions` store text primary keys
   and JSONB objects. Unknown fields and explicit JSON nulls survive round trips;
   no MongoDB types or query maps cross the interface.
+- Type-only OAuth lookups select the lowest internal identity sequence number.
+  Heartbeats and profile updates retain this number. Existing installations
+  need permission to alter the profile table on first upgrade. Old rows get a
+  stable order during migration because their original registration order was
+  never stored. The sequence number does not appear in the profile JSON.
 - Profile PUT performs an atomic top-level merge. Its existed flag comes from a
   private revision counter, so concurrent registration preserves 201/200
   decisions. This counter is never returned in documents.

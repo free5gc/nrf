@@ -35,7 +35,7 @@ func (n *nrfPostgres) GetNfProfile(ctx context.Context, id string) (db.Document,
 
 func (n *nrfPostgres) GetNfProfileByType(ctx context.Context, nfType string) (db.Document, error) {
 	return scanDocument(n.pool.QueryRow(ctx,
-		"SELECT document FROM nrf_profiles WHERE document->>'nfType' = $1 LIMIT 1", nfType))
+		"SELECT document FROM nrf_profiles WHERE document->>'nfType' = $1 ORDER BY seq LIMIT 1", nfType))
 }
 
 func (n *nrfPostgres) PatchNfProfile(ctx context.Context, id string, patch json.RawMessage) (db.Document, error) {

@@ -51,14 +51,11 @@ func discoveryFilter(f *sqlFilter, q db.NfDiscoveryQuery) (string, error) {
 		}))
 	}
 	if q.TargetPlmnList != nil {
-		var plmns []string
-		for _, fields := range legacyPlmns(first(q.TargetPlmnList)) {
-			plmns = append(plmns, f.elem(root, "plmnList", func(e string) string { return f.fields(e, fields) }))
-		}
+		plmns := legacyPlmns(first(q.TargetPlmnList))
 		if len(plmns) == 0 {
 			return "", fmt.Errorf("discovery target-plmn-list has no match clauses")
 		}
-		add(or(plmns...))
+		add(f.anyObject(root, "plmnList", plmns))
 	}
 	for _, field := range []struct {
 		values []string
@@ -74,14 +71,12 @@ func discoveryFilter(f *sqlFilter, q db.NfDiscoveryQuery) (string, error) {
 		}
 	}
 	if q.Snssais != nil {
-		var slices []string
+		var slices []map[string]interface{}
 		value := first(q.Snssais)
 		if len(value) >= 2 {
-			for _, fields := range legacySnssais(value[1 : len(value)-1]) {
-				slices = append(slices, f.elem(root, "sNssais", func(e string) string { return f.fields(e, fields) }))
-			}
+			slices = legacySnssais(value[1 : len(value)-1])
 		}
-		add(or(append(slices, f.missing(root, "sNssais"))...))
+		add(or(f.anyObject(root, "sNssais", slices), f.missing(root, "sNssais")))
 	}
 	if q.NsiList != nil {
 		add(f.all(root, "nsiList", strings.Split(first(q.NsiList), ",")))
@@ -227,11 +222,9 @@ func (f *sqlFilter) all(root, path string, values []string) string {
 	if len(values) == 0 {
 		return "FALSE"
 	}
-	parts := make([]string, 0, len(values))
-	for _, value := range values {
-		parts = append(parts, f.equal(root, path, value))
-	}
-	return and(parts...)
+	a := f.alias()
+	return "EXISTS(SELECT 1 FROM " + f.values(root, path) + " AS " + a + "(value) WHERE " +
+		"jsonb_typeof(" + a + ".value) IN ('array','string') AND " + a + ".value ?& " + f.bind(values) + "::text[])"
 }
 
 func (f *sqlFilter) dnn(root, slices, dnns, value string) string {

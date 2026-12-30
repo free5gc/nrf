@@ -79,12 +79,40 @@ func (f *sqlFilter) elem(root, path string, condition func(string) string) strin
 		jsonArray(alias+".value") + " AS " + element + "(value) WHERE " + predicate + ")"
 }
 
-func (f *sqlFilter) oneOf(root, path string, values []string) string {
-	parts := make([]string, 0, len(values))
-	for _, value := range values {
-		parts = append(parts, f.equal(root, path, value))
+// Bind the entire list as one array, independent of the number of query values.
+func jsonList[T any](f *sqlFilter, values []T) string {
+	raw := make([]json.RawMessage, len(values))
+	for i, v := range values {
+		data, err := json.Marshal(v)
+		if err != nil {
+			f.err = err
+			return "ARRAY[]::jsonb[]"
+		}
+		raw[i] = data
 	}
-	return or(parts...)
+	return f.bind(raw) + "::jsonb[]"
+}
+
+func (f *sqlFilter) oneOf(root, path string, values []string) string {
+	return f.anyValue(root, path, jsonList(f, values))
+}
+
+// A field can be a scalar or an array (e.g. serviceName and dnaiList).
+func (f *sqlFilter) anyValue(root, path, array string) string {
+	a := f.alias()
+	return "EXISTS(SELECT 1 FROM " + f.values(root, path) + " AS " + a + "(value) WHERE " +
+		a + ".value = ANY(" + array + ") OR EXISTS(SELECT 1 FROM " + jsonArray(a+".value") +
+		" AS item(value) WHERE item.value = ANY(" + array + ")))"
+}
+
+// Compare each requested object against a single element. Omitted fields
+// (e.g. sd) impose no condition on that element.
+func (f *sqlFilter) anyObject(root, path string, objects []map[string]interface{}) string {
+	if len(objects) == 0 {
+		return "FALSE"
+	}
+	list := jsonList(f, objects)
+	return f.elem(root, path, func(e string) string { return e + " @> ANY(" + list + ")" })
 }
 
 func (f *sqlFilter) optional(root, path string, value interface{}) string {

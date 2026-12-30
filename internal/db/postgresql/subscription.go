@@ -31,25 +31,24 @@ func (n *nrfPostgres) ListSubscriptionsByFilter(
 		predicate = and(f.equal(root, "subscrCond.amfSetId", match.AmfSetID),
 			f.equal(root, "subscrCond.amfRegionId", match.AmfRegionID))
 	case db.MatchGuami:
-		var parts []string
+		var guamis []map[string]interface{}
 		for _, g := range match.GuamiList {
-			if g.PlmnId == nil || g.AmfId == "" {
-				continue
+			if g.PlmnId != nil && g.AmfId != "" {
+				guamis = append(guamis, modelFields(g))
 			}
-			fields := modelFields(g)
-			parts = append(parts, f.elem(root, "subscrCond.guamiList", func(e string) string { return f.fields(e, fields) }))
 		}
-		predicate = or(parts...)
+		// Exact JSONB identity includes absence of plmnId.nid and ignores key order.
+		list := jsonList(f, guamis)
+		predicate = f.elem(root, "subscrCond.guamiList", func(e string) string { return e + " = ANY(" + list + ")" })
 	case db.MatchNetworkSlice:
 		if len(match.Snssais) == 0 {
 			return nil, fmt.Errorf("network slice match requires slices")
 		}
-		var slices []string
+		var slices []map[string]interface{}
 		for _, slice := range match.Snssais {
-			fields := modelFields(slice)
-			slices = append(slices, f.elem(root, "subscrCond.snssaiList", func(e string) string { return f.fields(e, fields) }))
+			slices = append(slices, modelFields(slice))
 		}
-		predicate = or(slices...)
+		predicate = f.anyObject(root, "subscrCond.snssaiList", slices)
 		if len(match.NsiList) > 0 {
 			predicate = and(predicate, f.oneOf(root, "subscrCond.nsiList", match.NsiList))
 		}

@@ -168,3 +168,76 @@ func TestConfigurationRequired(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestProfileSelectionSurvivesHeartbeatAndMigration(t *testing.T) {
+	n, _ := testStore(t)
+	ctx := t.Context()
+	// Simulate the previous schema in this test's private database namespace.
+	_, err := n.pool.Exec(ctx, "ALTER TABLE nrf_profiles DROP COLUMN seq")
+	require.NoError(t, err)
+	_, err = n.PutNfProfile(ctx, "z-first",
+		db.Document{"nfType": "UDM", "nfServices": []db.Document{{"serviceName": "nudm-uecm"}}})
+	require.NoError(t, err)
+	require.NoError(t, n.initialize(ctx))
+	_, err = n.PutNfProfile(ctx, "a-next",
+		db.Document{"nfType": "UDM", "nfServices": []db.Document{{"serviceName": "nudm-sdm"}}})
+	require.NoError(t, err)
+	require.NoError(t, n.initialize(ctx))
+	for i := range 100 {
+		id := []string{"z-first", "a-next"}[i%2]
+		require.NoError(t, n.RecordNfHeartbeat(ctx, id, 10, time.Now()))
+		profile, getErr := n.GetNfProfileByType(ctx, "UDM")
+		require.NoError(t, getErr)
+		require.Equal(t, "z-first", profile["nfInstanceId"])
+		require.NotContains(t, profile, "seq")
+	}
+	require.NoError(t, n.DeleteNfProfile(ctx, "z-first"))
+	profile, err := n.GetNfProfileByType(ctx, "UDM")
+	require.NoError(t, err)
+	require.Equal(t, "a-next", profile["nfInstanceId"])
+}
+
+func TestDiscoveryListQuerySize(t *testing.T) {
+	query := func(count int) db.NfDiscoveryQuery {
+		return db.NfDiscoveryQuery{
+			ServiceNames:   []string{strings.Repeat("other,", count) + "namf-comm"},
+			NsiList:        []string{strings.Repeat("one,", count) + "two"},
+			TargetPlmnList: []string{"[" + strings.Repeat(`{"mcc":"001","mnc":"01"},`, count) + `{"mcc":"208","mnc":"93"}]`},
+			Snssais:        []string{"[" + strings.Repeat(`{"sst":2},`, count) + `{"sst":1}]`},
+		}
+	}
+	small, large := &sqlFilter{}, &sqlFilter{}
+	want, err := discoveryFilter(small, query(0))
+	require.NoError(t, err)
+	got, err := discoveryFilter(large, query(9999))
+	require.NoError(t, err)
+	require.NoError(t, large.err)
+	require.Equal(t, want, got)
+	require.Len(t, large.args, len(small.args))
+}
+
+func TestLargeDiscoveryLists(t *testing.T) {
+	n, _ := testStore(t)
+	ctx := t.Context()
+	profile := db.Document{
+		"nfStatus": "REGISTERED", "nfType": "AMF",
+		"nfServices": []db.Document{{"serviceName": "namf-comm", "nfServiceStatus": "REGISTERED"}},
+		"plmnList":   []db.Document{{"mcc": "208", "mnc": "93"}},
+		"sNssais":    []db.Document{{"sst": 1, "sd": "010203"}},
+		"nsiList":    []string{"one", "two"},
+	}
+	_, err := n.PutNfProfile(ctx, "match", profile)
+	require.NoError(t, err)
+	q := db.NfDiscoveryQuery{
+		ServiceNames: []string{strings.Repeat("other,", 9999) + "namf-comm"},
+		NsiList:      []string{"one,two"}, Snssais: []string{`[{"sst":2},{"sst":1}]`},
+		TargetPlmnList: []string{`[{"mcc":"001","mnc":"01"},{"mcc":"208","mnc":"93"}]`},
+	}
+	docs, err := n.DiscoverNfProfiles(ctx, q)
+	require.NoError(t, err)
+	require.Len(t, docs, 1)
+	q.NsiList = []string{"one,three"}
+	docs, err = n.DiscoverNfProfiles(ctx, q)
+	require.NoError(t, err)
+	require.Empty(t, docs)
+}
