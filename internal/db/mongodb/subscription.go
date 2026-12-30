@@ -35,15 +35,23 @@ func subscriptionFilter(f db.SubscriptionMatch) (bson.M, error) {
 	case db.MatchAmf:
 		return bson.M{"subscrCond.amfSetId": f.AmfSetID, "subscrCond.amfRegionId": f.AmfRegionID}, nil
 	case db.MatchGuami:
-		var filter bson.M
-		if f.GuamiList != nil {
-			var guamis bson.A
-			for _, guami := range f.GuamiList {
-				guamis = append(guamis, bson.M{"subscrCond.guamiList": bson.M{"$elemMatch": matchDocument(guami)}})
+		var guamis bson.A
+		for _, g := range f.GuamiList {
+			if g.PlmnId == nil || g.AmfId == "" {
+				continue
 			}
-			filter = bson.M{"$or": guamis}
+			fields := bson.M{"amfId": g.AmfId, "plmnId.mcc": g.PlmnId.Mcc, "plmnId.mnc": g.PlmnId.Mnc}
+			if g.PlmnId.Nid != "" {
+				fields["plmnId.nid"] = g.PlmnId.Nid
+			} else {
+				fields["plmnId.nid"] = bson.M{"$exists": false}
+			}
+			guamis = append(guamis, bson.M{"subscrCond.guamiList": bson.M{"$elemMatch": fields}})
 		}
-		return filter, nil
+		if len(guamis) == 0 {
+			return bson.M{"_id": bson.M{"$in": bson.A{}}}, nil
+		}
+		return bson.M{"$or": guamis}, nil
 	case db.MatchNetworkSlice:
 		var slices bson.A
 		for _, snssai := range f.Snssais {

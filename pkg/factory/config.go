@@ -17,6 +17,7 @@ import (
 	"github.com/asaskevich/govalidator"
 	"github.com/google/uuid"
 
+	"github.com/free5gc/nrf/internal/db/mongodb/validation"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/openapi/models"
 )
@@ -104,8 +105,8 @@ type Info struct {
 
 type DbConfig struct {
 	Type       string            `yaml:"type" valid:"required,in(mongodb|postgresql)"`
-	Mongodb    *MongodbConfig    `yaml:"mongodb,omitempty" valid:"optional"`
-	Postgresql *PostgresqlConfig `yaml:"postgresql,omitempty" valid:"optional"`
+	Mongodb    *MongodbConfig    `yaml:"mongodb,omitempty" valid:"-"`
+	Postgresql *PostgresqlConfig `yaml:"postgresql,omitempty" valid:"-"`
 }
 
 // PostgresqlConfig uses a connection URL containing the database name and TLS settings.
@@ -127,7 +128,17 @@ func (c *PostgresqlConfig) Validate() error {
 
 type MongodbConfig struct {
 	Name string `yaml:"name" valid:"type(string),required"`
-	Url  string `yaml:"url" valid:"requrl,required"`
+	Url  string `yaml:"url" valid:"-"`
+}
+
+func (c *MongodbConfig) Validate() error {
+	if c == nil {
+		return fmt.Errorf("db.mongodb is required for mongodb")
+	}
+	if c.Name == "" {
+		return fmt.Errorf("db.mongodb.name is required")
+	}
+	return validation.URI(c.Url)
 }
 
 type Configuration struct {
@@ -709,13 +720,7 @@ func (c *Configuration) ResolveDbConfig() (*DbConfig, error) {
 	default:
 		return nil, fmt.Errorf("unsupported db type %q", cfg.Type)
 	}
-	if cfg.Mongodb == nil {
-		return nil, fmt.Errorf("db.mongodb is required for mongodb")
-	}
-	if _, err := govalidator.ValidateStruct(cfg); err != nil {
-		return nil, err
-	}
-	if _, err := govalidator.ValidateStruct(cfg.Mongodb); err != nil {
+	if err := cfg.Mongodb.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil

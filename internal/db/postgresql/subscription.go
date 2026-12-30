@@ -31,16 +31,12 @@ func (n *nrfPostgres) ListSubscriptionsByFilter(
 		predicate = and(f.equal(root, "subscrCond.amfSetId", match.AmfSetID),
 			f.equal(root, "subscrCond.amfRegionId", match.AmfRegionID))
 	case db.MatchGuami:
-		if match.GuamiList == nil {
-			predicate = "TRUE"
-			break
-		}
-		if len(match.GuamiList) == 0 {
-			return nil, fmt.Errorf("guami match requires nonempty guami list")
-		}
 		var parts []string
-		for _, guami := range match.GuamiList {
-			fields := modelFields(guami)
+		for _, g := range match.GuamiList {
+			if g.PlmnId == nil || g.AmfId == "" {
+				continue
+			}
+			fields := modelFields(g)
 			parts = append(parts, f.elem(root, "subscrCond.guamiList", func(e string) string { return f.fields(e, fields) }))
 		}
 		predicate = or(parts...)

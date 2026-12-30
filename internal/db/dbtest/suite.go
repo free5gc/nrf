@@ -146,6 +146,7 @@ func RunSuite(t *testing.T, impl db.NrfDbOperation) {
 		require.NoError(t, impl.DeleteSubscription(ctx, "match-sub"))
 	})
 
+	t.Run("GUAMI identity", func(t *testing.T) { runGuamiSuite(t, impl) })
 	t.Run("heartbeat suspension lifecycle", func(t *testing.T) { runHeartbeatSuite(t, impl) })
 	t.Run("legacy heartbeat timer values", func(t *testing.T) { runHeartbeatTimerSuite(t, impl) })
 	t.Run("discovery conditions", func(t *testing.T) { runDiscoverySuite(t, impl) })
@@ -244,4 +245,41 @@ func normalized(t *testing.T, doc db.Document) db.Document {
 	var result db.Document
 	require.NoError(t, json.Unmarshal(raw, &result))
 	return result
+}
+
+func runGuamiSuite(t *testing.T, impl db.NrfDbOperation) {
+	ctx := t.Context()
+	guami := func(amf, mcc, nid string) models.Guami {
+		return models.Guami{AmfId: amf, PlmnId: &models.PlmnIdNid{Mcc: mcc, Mnc: "93", Nid: nid}}
+	}
+	plain := guami("cafe00", "208", "")
+	private := guami("cafe00", "208", "123456789ab")
+	for id, list := range map[string][]models.Guami{
+		"plain": {plain}, "private": {private},
+		"split": {guami("cafe00", "209", ""), guami("cafe01", "208", "")},
+	} {
+		sub := db.Document{"subscriptionId": id, "subscrCond": db.Document{"guamiList": list}}
+		require.NoError(t, impl.CreateSubscription(ctx, normalized(t, sub)))
+	}
+	for _, tc := range []struct {
+		list []models.Guami
+		want []string
+	}{
+		{[]models.Guami{plain}, []string{"plain"}},
+		{[]models.Guami{private}, []string{"private"}},
+		{[]models.Guami{private, plain}, []string{"plain", "private"}},
+		{[]models.Guami{guami("cafe00", "208", "123456789ac")}, nil},
+		{nil, nil},
+	} {
+		got, err := impl.ListSubscriptionsByFilter(ctx, db.SubscriptionMatch{Kind: db.MatchGuami, GuamiList: tc.list})
+		require.NoError(t, err)
+		var ids []string
+		for _, sub := range got {
+			ids = append(ids, sub["subscriptionId"].(string))
+		}
+		require.ElementsMatch(t, tc.want, ids)
+	}
+	for _, id := range []string{"plain", "private", "split"} {
+		require.NoError(t, impl.DeleteSubscription(ctx, id))
+	}
 }

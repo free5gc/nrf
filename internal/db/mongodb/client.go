@@ -28,11 +28,11 @@ func WithClient(client *mongo.Client, name string) db.NrfDbOperation {
 
 // NewNrf encapsulates mongoapi's legacy process-wide client for phase one.
 func NewNrf(ctx context.Context, cfg *factory.MongodbConfig) (db.NrfDbOperation, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("mongodb configuration is required")
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 	if err := mongoapi.SetMongoDB(cfg.Name, cfg.Url); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not initialize MongoDB")
 	}
 	n := &nrfMongo{client: mongoapi.Client, databaseName: cfg.Name}
 	n.ensureNfProfileIndexes(ctx)

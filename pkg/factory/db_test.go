@@ -22,6 +22,7 @@ func TestNewAndLegacyFullConfigValidation(t *testing.T) {
 		cfg.Configuration.Sbi = &Sbi{Scheme: "http", BindingIPv4: "127.0.0.10"}
 		cfg.Configuration.DefaultPlmnId = models.PlmnId{Mcc: "208", Mnc: "93"}
 		cfg.Configuration.ServiceNameList = []string{"nnrf-nfm", "nnrf-disc"}
+		cfg.Configuration.Db.Postgresql = &PostgresqlConfig{}
 		if legacy {
 			cfg.Configuration.MongoDBName = cfg.Configuration.Db.Mongodb.Name
 			cfg.Configuration.MongoDBUrl = cfg.Configuration.Db.Mongodb.Url
@@ -103,4 +104,22 @@ func TestPostgresqlConfig(t *testing.T) {
 			require.True(t, ok)
 		})
 	}
+}
+
+func TestMongoDriverValidation(t *testing.T) {
+	for _, uri := range []string{
+		"mongodb://user:p^ss|word@localhost", "mongodb://a:27017,b",
+		"mongodb://[::1]:27017,[::2]:27017", "mongodb://%2Ftmp%2Fmongodb-27017.sock",
+	} {
+		cfg := Configuration{MongoDBName: "legacy", MongoDBUrl: uri}
+		_, err := cfg.ResolveDbConfig()
+		require.NoError(t, err)
+		cfg.Db = &DbConfig{Type: "mongodb", Mongodb: &MongodbConfig{Name: "test", Url: uri}, Postgresql: &PostgresqlConfig{}}
+		_, err = cfg.ResolveDbConfig()
+		require.NoError(t, err)
+	}
+	cfg := Configuration{MongoDBName: "legacy", MongoDBUrl: "mongodb://user:secret@localhost:99999"}
+	_, err := cfg.ResolveDbConfig()
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret")
 }
