@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 
+	nrf_context "github.com/free5gc/nrf/internal/context"
 	"github.com/free5gc/nrf/internal/logger"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFMgmt"
@@ -47,36 +48,37 @@ func (s *nnrfService) getNFManagementClient(uri string) *NFMgmt.APIClient {
 func (s *nnrfService) SendNFStatusNotify(
 	notification_event models.Nrf_NFMgmt_NotificationEventType,
 	nfInstanceUri string,
-	url string,
+	target nrf_context.NotificationTarget,
 	nfProfile *models.Nrf_NFMgmt_NFProfile,
 ) *models.ProblemDetails {
 	logger.ConsumerLog.Infoln("SendNFStatusNotify")
 
-	client := s.getNFManagementClient(url)
+	client := s.getNFManagementClient(target.Uri)
 	if client == nil {
 		return &models.ProblemDetails{
 			Status: http.StatusInternalServerError,
 			Cause:  "NEW_CLIENT_ERROR",
-			Detail: fmt.Sprintf("Can't Get/New Client for url for [%+v]", url),
+			Detail: fmt.Sprintf("Can't Get/New Client for url for [%+v]", target.Uri),
 		}
 	}
 	s.nfMngmntMu.RLock()
 	defer s.nfMngmntMu.RUnlock()
 
-	notifcationData := models.Nrf_NFMgmt_NotificationData{
+	notificationData := models.Nrf_NFMgmt_NotificationData{
 		Event:         notification_event,
 		NfInstanceUri: nfInstanceUri,
-	}
-	if nfProfile != nil {
-		notifcationData.NfProfile = nfProfile
+		NfProfile:     nfProfile,
+		SubscriptionContext: &models.Nrf_NFMgmt_SubscriptionContext{
+			SubscriptionId: target.SubscriptionID,
+		},
 	}
 
 	request := &NFMgmt.CreateSubscriptionOnNFStatusEventRequest{
-		RequestBody: &notifcationData,
+		RequestBody: &notificationData,
 	}
 
 	_, err := client.SubscriptionsCollectionApi.CreateSubscriptionOnNFStatusEvent(
-		context.Background(), url, request)
+		context.Background(), target.Uri, request)
 	if err != nil {
 		logger.NfmLog.Infof("Notify fail: %v", err)
 		problemDetails := &models.ProblemDetails{

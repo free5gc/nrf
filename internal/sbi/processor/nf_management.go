@@ -218,11 +218,14 @@ func (p *Processor) notifySubscribers(
 	payload := nfProfile
 	if event == models.Nrf_NFMgmt_NotificationEventType_DEREGISTERED {
 		payload = nil
+	} else if done, ok := p.pendingDrops.Load(nfProfile.NfInstanceId); ok {
+		// A new registration or update must not overtake this instance's in-flight deregistration.
+		<-done.(chan struct{})
 	}
 	nfInstanceUri := nrf_context.GetNfInstanceURI(nfProfile.NfInstanceId)
 	for _, target := range nrf_context.GetNotificationUri(nfProfile) {
 		if pd := p.Consumer().SendNFStatusNotify(
-			event, nfInstanceUri, target.Uri, payload); pd != nil {
+			event, nfInstanceUri, target, payload); pd != nil {
 			logger.NfmLog.Errorf("Notify %s failed: %+v", target.Uri, pd)
 		}
 	}
@@ -281,8 +284,13 @@ func (p *Processor) DropStaleSuspendedNfProfiles(ctx context.Context) {
 	}
 
 	forEachConcurrently(dropped, func(profile *models.Nrf_NFMgmt_NFProfile) {
-		// An instance registered again meanwhile notified REGISTERED; a DEREGISTERED sent now would land
-		// after it.
+		// Publish before the check: a later registration waits for all callbacks, while an
+		// earlier registration is visible to registeredAgain. The sweeper runs one pass at a time.
+		done := make(chan struct{})
+		p.pendingDrops.Store(profile.NfInstanceId, done)
+		defer p.pendingDrops.Delete(profile.NfInstanceId)
+		defer close(done)
+
 		if registeredAgain(ctx, coll, profile.NfInstanceId) {
 			return
 		}
