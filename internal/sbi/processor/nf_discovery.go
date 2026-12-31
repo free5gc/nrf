@@ -7,9 +7,12 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/dlclark/regexp2"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 
@@ -129,12 +132,16 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 
 	// nfProfile data for response
 	var nfProfilesStruct []models.Nrf_NFDisc_NFProfile
-	if err = timedecode.Decode(nfProfilesRaw, &nfProfilesStruct); err != nil {
-		logger.DiscLog.Errorf("NF Profile Raw decode error: %+v", err)
+	err = timedecode.Decode(nfProfilesRaw, &nfProfilesStruct)
+	if err == nil {
+		nfProfilesStruct, err = filterDiscoveredServices(nfProfilesRaw, nfProfilesStruct, queryParameters)
+	}
+	if err != nil {
+		logger.DiscLog.Errorf("Prepare discovery result: %+v", err)
 		problemDetails := &models.ProblemDetails{
 			Title:  "System failure",
 			Status: http.StatusInternalServerError,
-			Detail: err.Error(),
+			Detail: "Could not prepare NF profiles for discovery",
 			Cause:  "SYSTEM_FAILURE",
 		}
 		util.GinProblemJson(c, problemDetails)
@@ -176,12 +183,126 @@ func (p *Processor) NFDiscoveryProcedure(c *gin.Context, queryParameters url.Val
 	// Cache lifetime tracks the suspension deadline: a longer one would let consumers keep routing
 	// to instances the NRF already suspended.
 	validityPeriod := factory.NrfConfig.GetHeartbeatSuspendDeadline()
-	// Build SearchResult model
-	searchResult := &models.Nrf_NFDisc_SearchResult{
+	// The OpenAPI model omits empty slices, but a search with no matches returns an empty array.
+	if nfProfilesStruct == nil {
+		nfProfilesStruct = []models.Nrf_NFDisc_NFProfile{}
+	}
+	c.JSON(http.StatusOK, struct {
+		ValidityPeriod int32                         `json:"validityPeriod"`
+		NfInstances    []models.Nrf_NFDisc_NFProfile `json:"nfInstances"`
+	}{
 		ValidityPeriod: int32(validityPeriod),
 		NfInstances:    nfProfilesStruct,
+	})
+}
+
+type serviceDomainRestriction struct {
+	AllowedNfDomains []string
+}
+
+type profileDomainRestrictions struct {
+	AllowedNfDomains []string
+	NfServices       []serviceDomainRestriction
+	NfServiceList    map[string]serviceDomainRestriction
+}
+
+func filterDiscoveredServices(
+	raw []map[string]interface{}, profiles []models.Nrf_NFDisc_NFProfile, query url.Values,
+) ([]models.Nrf_NFDisc_NFProfile, error) {
+	var names []string
+	if query.Has("service-names") {
+		names = strings.Split(query.Get("service-names"), ",")
 	}
-	c.JSON(http.StatusOK, searchResult)
+	fqdn := query.Get("requester-nf-instance-fqdn")
+	if names == nil && fqdn == "" {
+		return profiles, nil
+	}
+
+	var restrictions []profileDomainRestrictions
+	if fqdn != "" {
+		// The discovery models omit these registration-only authorization attributes.
+		if err := timedecode.Decode(raw, &restrictions); err != nil {
+			return nil, err
+		}
+	}
+
+	patternMatches := make(map[string]bool)
+	matches := func(service models.Nrf_NFDisc_NFService, domains []string) (bool, error) {
+		if service.NfServiceStatus != models.Nrf_NFMgmt_NFServiceStatus_REGISTERED ||
+			(names != nil && !slices.Contains(names, string(service.ServiceName))) {
+			return false, nil
+		}
+		if fqdn == "" || domains == nil {
+			return true, nil
+		}
+		return matchDiscoveryDomain(fqdn, domains, patternMatches)
+	}
+
+	matchingProfiles := profiles[:0]
+	for i := range profiles {
+		profile := &profiles[i]
+		var domains profileDomainRestrictions
+		if fqdn != "" {
+			domains = restrictions[i]
+		}
+
+		services := profile.NfServices[:0]
+		for j, service := range profile.NfServices {
+			allowedDomains := domains.AllowedNfDomains
+			if fqdn != "" && domains.NfServices[j].AllowedNfDomains != nil {
+				allowedDomains = domains.NfServices[j].AllowedNfDomains
+			}
+			match, err := matches(service, allowedDomains)
+			if err != nil {
+				return nil, err
+			}
+			if match {
+				services = append(services, service)
+			}
+		}
+		profile.NfServices = services
+
+		for id, service := range profile.NfServiceList {
+			allowedDomains := domains.NfServiceList[id].AllowedNfDomains
+			if allowedDomains == nil {
+				allowedDomains = domains.AllowedNfDomains
+			}
+			match, err := matches(service, allowedDomains)
+			if err != nil {
+				return nil, err
+			}
+			if !match {
+				delete(profile.NfServiceList, id)
+			}
+		}
+		if len(profile.NfServices) != 0 || len(profile.NfServiceList) != 0 {
+			matchingProfiles = append(matchingProfiles, *profile)
+		}
+	}
+	return matchingProfiles, nil
+}
+
+func matchDiscoveryDomain(fqdn string, domains []string, patternMatches map[string]bool) (bool, error) {
+	for _, pattern := range domains {
+		match, cached := patternMatches[pattern]
+		if !cached {
+			re, err := regexp2.Compile(pattern, regexp2.ECMAScript)
+			if err != nil {
+				return false, fmt.Errorf("invalid allowedNfDomains pattern: %w", err)
+			}
+			// Registered patterns may use backtracking constructs. Bound the cost of one match.
+			re.MatchTimeout = 100 * time.Millisecond
+			match, err = re.MatchString(fqdn)
+			if err != nil {
+				return false, fmt.Errorf("evaluate allowedNfDomains pattern: %w", err)
+			}
+			patternMatches[pattern] = match
+		}
+		if match {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func buildFilter(queryParameters url.Values) (bson.M, error) {
@@ -217,56 +338,31 @@ func buildFilter(queryParameters url.Values) (bson.M, error) {
 		filter["$and"] = append(filter["$and"].([]bson.M), requesterNfTypeFilter)
 	}
 
-	// [Query-3] service-names
-	// TODO: return exist service name
-	if queryParameters["service-names"] != nil {
-		serviceNames := queryParameters["service-names"][0]
-		serviceNamesSplit := strings.Split(serviceNames, ",")
-		var serviceNamesBsonArray bson.A
-
-		for _, v := range serviceNamesSplit {
-			serviceNamesBsonArray = append(serviceNamesBsonArray, v)
+	// [Query-3] service-names. Filter candidate profiles before applying service-level authorization.
+	if queryParameters.Has("service-names") {
+		serviceNames := strings.Split(queryParameters.Get("service-names"), ",")
+		serviceNamesBsonArray := make(bson.A, 0, len(serviceNames))
+		for _, name := range serviceNames {
+			if name == "" {
+				return nil, fmt.Errorf("service-names must contain non-empty service names")
+			}
+			serviceNamesBsonArray = append(serviceNamesBsonArray, name)
 		}
 		serviceNamesFilter := bson.M{
-			"nfServices": bson.M{
-				"$elemMatch": bson.M{
-					"serviceName": bson.M{
-						// get all service in array
-						"$in": serviceNamesBsonArray,
-					},
-					// the service need to be registered
-					"nfServiceStatus": "REGISTERED",
-				},
+			"$or": []bson.M{
+				{"nfServices": bson.M{"$elemMatch": bson.M{
+					"serviceName":     bson.M{"$in": serviceNamesBsonArray},
+					"nfServiceStatus": string(models.Nrf_NFMgmt_NFServiceStatus_REGISTERED),
+				}}},
+				{"nfServiceList": bson.M{"$exists": true}},
 			},
 		}
 		filter["$and"] = append(filter["$and"].([]bson.M), serviceNamesFilter)
 	}
 
-	// [Query-4] requester-nfinstance-fqdn
-	if queryParameters["requester-nf-instance-fqdn"] != nil {
-		requesterNfinstanceFqdn := queryParameters["requester-nf-instance-fqdn"][0]
-
-		requesterNfinstanceFqdnFilter := bson.M{
-			"$or": []bson.M{
-				{
-					"nfServices": bson.M{
-						"$elemMatch": bson.M{
-							"allowedNfDomains": requesterNfinstanceFqdn,
-						},
-					},
-				},
-				{ // if not provided, allow any.
-					"nfServices": bson.M{
-						"$elemMatch": bson.M{
-							"allowedNfDomains": bson.M{
-								"$exists": false,
-							},
-						},
-					},
-				},
-			},
-		}
-		filter["$and"] = append(filter["$and"].([]bson.M), requesterNfinstanceFqdnFilter)
+	// [Query-4] requester-nf-instance-fqdn is applied to the matched services after the lookup.
+	if queryParameters.Has("requester-nf-instance-fqdn") && queryParameters.Get("requester-nf-instance-fqdn") == "" {
+		return nil, fmt.Errorf("requester-nf-instance-fqdn must be non-empty")
 	}
 
 	// [Query-5] target-plmn-list [C] = Mcc + Mnc

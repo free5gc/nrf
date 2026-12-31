@@ -4,6 +4,7 @@ go 1.26.2
 
 require (
 	github.com/asaskevich/govalidator v0.0.0-20210307081110-f21760c49a8d
+	github.com/dlclark/regexp2 v1.11.5
 	github.com/evanphx/json-patch/v5 v5.9.0
 	github.com/free5gc/openapi v1.3.1
 	github.com/free5gc/util v1.4.1
